@@ -3,7 +3,7 @@
 use models::{CausalLM, ModelRegistry};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use rt_core::optim::{AdaptiveScheduler, AdamW, CosineScheduler, GradScaler};
+use rt_core::optim::{AdamW, AdaptiveScheduler, CosineScheduler, GradScaler};
 use rt_core::{DType, Device, RtError, Tensor};
 use std::path::Path;
 
@@ -311,10 +311,7 @@ impl PyModel {
             let seq_len = ctx.len();
             let x = Tensor::from_u32(ctx, &[1, seq_len], dev).map_err(to_py_err)?;
             let logits = self.inner.forward(&x).map_err(to_py_err)?;
-            let (_b, s, vocab) = logits
-                .inner
-                .dims3()
-                .map_err(|e| to_py_err(e.into()))?;
+            let (_b, s, vocab) = logits.inner.dims3().map_err(|e| to_py_err(e.into()))?;
             let last_logits = logits
                 .inner
                 .narrow(1, s - 1, 1)
@@ -664,7 +661,10 @@ fn train_rust(
         };
 
         let mut val_loss_opt: Option<f64> = None;
-        if val_count > 0 && save_every > 0 && ((step + 1) % save_every == 0 || (step + 1) == total_steps) {
+        if val_count > 0
+            && save_every > 0
+            && ((step + 1) % save_every == 0 || (step + 1) == total_steps)
+        {
             let mut vsum = 0.0f64;
             for vi in 0..val_count {
                 let (vx_ids, vy_ids) = shard.get_sequence(train_count + vi);
@@ -686,10 +686,20 @@ fn train_rust(
                 model
                     .save_lora_safetensors(&best_dir.join("adapter.safetensors"))
                     .map_err(to_py_err)?;
-                println!("[VAL] step={} val_loss={:.4} (val_ppl={:.2}) — NEW BEST saved!", step + 1, vavg, vppl);
+                println!(
+                    "[VAL] step={} val_loss={:.4} (val_ppl={:.2}) — NEW BEST saved!",
+                    step + 1,
+                    vavg,
+                    vppl
+                );
             } else {
                 bad_evals += 1;
-                println!("[VAL] step={} val_loss={:.4} (best {:.4}) — bad_evals={bad_evals}/5", step + 1, vavg, val_loss_best);
+                println!(
+                    "[VAL] step={} val_loss={:.4} (best {:.4}) — bad_evals={bad_evals}/5",
+                    step + 1,
+                    vavg,
+                    val_loss_best
+                );
             }
         }
 
@@ -728,10 +738,7 @@ fn train_rust(
             break;
         }
 
-        if save_every > 0
-            && !found_inf
-            && ((step + 1) % save_every == 0 || (step + 1) == total_steps)
-        {
+        if save_every > 0 && ((step + 1) % save_every == 0 || (step + 1) == total_steps) {
             let ckpt_dir = out.join(format!("checkpoint-{}", step + 1));
             std::fs::create_dir_all(&ckpt_dir)
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
