@@ -1,0 +1,12 @@
+[package]
+name = "filter"
+version = "0.1.0"
+edition = "2021"
+autobins = false
+
+[[bin]]
+name = "ttb-filter"
+path = "src/main.rs"
+
+[dependencies]
+brain = { path = "../brain" }

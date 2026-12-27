@@ -1,0 +1,13 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "mymodel-rs"
+version = "0.1.0"
+description = "XDP-Forge: Forge open-source LLMs at Rust speed (PyO3 + Candle)"
+requires-python = ">=3.9"
+
+[tool.maturin]
+module-name = "mymodel._backend"
+features = ["pyo3/extension-module"]

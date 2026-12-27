@@ -1,0 +1,36 @@
+# Rust build artifacts
+/target/
+**/target/
+
+# Python environments & cache
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.whl
+*.so
+*.pyd
+*.dylib
+
+# Archives & local secrets
+*.zip
+.secrets.env
+.env
+
+# Private / company-specific files (not part of the public library)
+/private/
+
+# Large ML data, models, runs, and generated reports
+/data/
+/models/
+/runs/
+/reports/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+private/
+target/

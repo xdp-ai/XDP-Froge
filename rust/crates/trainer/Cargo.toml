@@ -1,0 +1,21 @@
+[package]
+name = "trainer"
+version = "0.1.0"
+edition = "2021"
+autobins = false
+
+[[bin]]
+name = "ttb-train"
+path = "src/main.rs"
+
+[features]
+# Forward CUDA FP16 backend flag to `llm_core` (candle CUDA on Kaggle 2x Tesla T4).
+# Default build stays std-only so `cargo check` works without CUDA/MSVC.
+cuda = ["llm_core/cuda"]
+candle = ["llm_core/candle"]
+brain_stack = ["llm_core/brain_stack"]
+
+[dependencies]
+brain = { path = "../brain" }
+safetensors_io = { path = "../safetensors_io" }
+llm_core = { path = "../llm_core" }

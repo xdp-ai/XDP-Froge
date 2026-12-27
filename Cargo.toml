@@ -1,0 +1,18 @@
+[workspace]
+members = [
+    "rust/crates/brain",
+    "rust/crates/filter",
+    "rust/crates/memory",
+    "rust/crates/trainer",
+    "rust/crates/safetensors_io",
+    "rust/crates/llm_core",
+    "rust/crates/rt_core",
+    "rust/crates/models",
+    "rust/crates/py_backend",
+]
+resolver = "2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

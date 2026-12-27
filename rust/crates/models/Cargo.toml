@@ -1,0 +1,17 @@
+[package]
+name = "models"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = ["candle"]
+candle = ["rt_core/candle"]
+cuda = ["rt_core/cuda"]
+metal = ["rt_core/metal"]
+
+[dependencies]
+rt_core = { path = "../rt_core" }
+candle-core = "0.11"
+candle-nn = "0.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

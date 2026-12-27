@@ -1,0 +1,11 @@
+[package]
+name = "safetensors_io"
+version = "0.1.0"
+edition = "2021"
+autobins = false
+
+[[bin]]
+name = "ttb-st"
+path = "src/main.rs"
+
+[dependencies]

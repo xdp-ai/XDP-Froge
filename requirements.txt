@@ -1,0 +1,22 @@
+# MyModel — Python dependencies, grouped by the pipeline stage that needs them.
+# Rust does the training, filtering, tokenizing and freezing. Python only does the work that
+# needs these libraries. Install only the groups you use.
+
+# --- data and conversion (to_text.py, fetch_dataset.py, prepare_data.py)
+datasets>=2.19
+Pillow>=10.0
+
+# --- vision and captions (photos_to_text.py, extract_vision_features.py, verify_merge.py)
+torch>=2.2
+transformers>=4.45
+numpy>=1.26
+safetensors>=0.4
+huggingface_hub>=0.23
+
+# --- evaluation, dashboards, reports (eval_baseline.py, dashboard.py, ablation_report.py)
+matplotlib>=3.7
+
+# --- optional
+kaggle>=1.6         # remote build/log automation via Kaggle API (scripts/kaggle_runner.py)
+pyngrok>=7.0        # public tunnel for serve_dashboard.py (only with NGROK_AUTHTOKEN)
+pyarrow>=12.0       # parquet reading in legacy auto_pipeline.py

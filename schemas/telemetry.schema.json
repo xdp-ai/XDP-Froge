@@ -1,0 +1,942 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Train The Best telemetry contract",
+  "description": "telemetry.jsonl: one JSON object per line, step records then one summary. model.axis.json: sidecar written next to each model.safetensors. Non-finite numbers are written as null. Canonical key is \"type\". Lines are JSON objects separated by LF, UTF-8 without BOM.",
+  "$defs": {
+    "step": {
+      "type": "object",
+      "required": [
+        "type",
+        "step",
+        "epoch",
+        "mode",
+        "loss",
+        "val_loss",
+        "rss_mb",
+        "accepted_ratio",
+        "coverage_ratio",
+        "rejected_noise_ratio",
+        "axis_drift",
+        "stack_activation_ratio",
+        "disk_writes_mb",
+        "loss_drop_per_mb_sec",
+        "rollback",
+        "device",
+        "elapsed_s"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "step"
+        },
+        "step": {
+          "type": "integer"
+        },
+        "epoch": {
+          "type": "integer"
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "baseline",
+            "random",
+            "loss",
+            "axis"
+          ]
+        },
+        "loss": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "val_loss": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "rss_mb": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "accepted_ratio": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "coverage_ratio": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "rejected_noise_ratio": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "axis_drift": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "stack_activation_ratio": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "disk_writes_mb": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "loss_drop_per_mb_sec": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "rollback": {
+          "type": "boolean"
+        },
+        "device": {
+          "type": "string",
+          "enum": [
+            "cpu",
+            "cuda",
+            "gpu",
+            "auto"
+          ],
+          "description": "Rust trainer device as requested/used. 'gpu' is accepted; actual CUDA kernels are not compiled in this revision, so training runs on CPU and the JSON reports the device string so callers can detect the fallback."
+        },
+        "gpus": {
+          "type": "string",
+          "description": "Comma-separated GPU indices from --gpus (e.g. \"0,1\"). Empty when none requested."
+        },
+        "elapsed_s": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "ram_used_mb": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "System RAM in use (MemTotal - MemAvailable), MiB. null when not measurable."
+        },
+        "ssd_spill_mb": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Data written to --spill-dir in this run, MiB. Absent when no spill occurred or spill is not implemented in the emitting binary."
+        }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "required": [
+        "type",
+        "mode",
+        "seed",
+        "steps",
+        "samples",
+        "final_loss",
+        "best_val_loss",
+        "final_val_loss",
+        "accepted_ratio",
+        "coverage_ratio",
+        "rejected_noise_ratio",
+        "stack_activation_ratio",
+        "rollbacks",
+        "axis_rejects",
+        "disk_writes_mb",
+        "peak_rss_mb",
+        "elapsed_s",
+        "device_requested",
+        "device_used",
+        "device_fallback",
+        "replay_used",
+        "coupling_norm"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "type": "string",
+          "const": "summary"
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "baseline",
+            "random",
+            "loss",
+            "axis"
+          ]
+        },
+        "seed": {
+          "type": "integer"
+        },
+        "steps": {
+          "type": "integer"
+        },
+        "samples": {
+          "type": "integer"
+        },
+        "final_loss": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "best_val_loss": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "final_val_loss": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "accepted_ratio": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "coverage_ratio": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "rejected_noise_ratio": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "stack_activation_ratio": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "rollbacks": {
+          "type": "integer"
+        },
+        "axis_rejects": {
+          "type": "integer"
+        },
+        "disk_writes_mb": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "peak_rss_mb": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "elapsed_s": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "device_requested": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "cpu",
+            "gpu"
+          ]
+        },
+        "device_used": {
+          "type": "string",
+          "enum": [
+            "cpu",
+            "cuda",
+            "gpu",
+            "auto"
+          ]
+        },
+        "gpus": {
+          "type": "string",
+          "description": "Comma-separated GPU indices from --gpus (e.g. \"0,1\"). Empty when none requested."
+        },
+        "device_fallback": {
+          "type": "boolean"
+        },
+        "replay_used": {
+          "type": "integer"
+        },
+        "coupling_norm": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "ram_used_mb": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "System RAM in use (MemTotal - MemAvailable), MiB. null when not measurable."
+        },
+        "ssd_spill_mb": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Data written to --spill-dir in this run, MiB. Absent when no spill occurred or spill is not implemented in the emitting binary."
+        }
+      }
+    },
+    "axis_sidecar": {
+      "type": "object",
+      "required": [
+        "schema",
+        "u_t",
+        "alpha",
+        "stability",
+        "stacks",
+        "metrics"
+      ],
+      "properties": {
+        "schema": {
+          "type": "string",
+          "const": "ttb.axis.v1"
+        },
+        "u_t": {
+          "type": "array",
+          "items": {
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "alpha": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "stability": {
+          "type": "object"
+        },
+        "stacks": {
+          "type": "array"
+        },
+        "metrics": {
+          "type": "object"
+        }
+      }
+    },
+    "filter": {
+      "type": "object",
+      "description": "One record per ttb-filter run (file or images mode). Bloom metrics report near-dup filter saturation.",
+      "required": [
+        "type",
+        "modality",
+        "docs_in",
+        "docs_out",
+        "docs_per_s",
+        "drop_reasons"
+      ],
+      "properties": {
+        "type": {
+          "const": "filter"
+        },
+        "modality": {
+          "type": "string",
+          "enum": [
+            "text",
+            "photo",
+            "video",
+            "3d",
+            "audio",
+            "mixed"
+          ]
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "file",
+            "images"
+          ]
+        },
+        "docs_in": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "docs_out": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "docs_per_s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "drop_reasons": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "bloom_fill_ratio": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "bloom_est_fpr": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      }
+    },
+    "gpu_run": {
+      "type": "object",
+      "description": "One record per GPU LoRA training run (continual_pipeline_v3 train). status=oom means the run stopped on CUDA out-of-memory.",
+      "required": [
+        "type",
+        "ts",
+        "mode",
+        "device_used",
+        "steps",
+        "batch_size",
+        "grad_accum",
+        "max_length",
+        "amp",
+        "grad_checkpointing",
+        "status"
+      ],
+      "properties": {
+        "type": {
+          "const": "gpu_run"
+        },
+        "ts": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "normal",
+            "ablation"
+          ]
+        },
+        "base_model": {
+          "type": "string"
+        },
+        "device_used": {
+          "type": "string",
+          "enum": [
+            "cuda",
+            "cpu"
+          ]
+        },
+        "steps": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "batch_size": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "grad_accum": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "max_length": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "amp": {
+          "type": "boolean"
+        },
+        "grad_checkpointing": {
+          "type": "boolean"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "oom",
+            "error"
+          ]
+        },
+        "mean_train_ce": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "guard_rollbacks": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "vram": {
+          "type": "object",
+          "required": [
+            "available"
+          ],
+          "properties": {
+            "available": {
+              "type": "boolean"
+            },
+            "peak_allocated_mb": {
+              "type": "number",
+              "minimum": 0
+            },
+            "peak_reserved_mb": {
+              "type": "number",
+              "minimum": 0
+            },
+            "total_mb": {
+              "type": "number",
+              "minimum": 0
+            }
+          }
+        },
+        "ram_used_mb": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "ssd_spill_mb": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
+    "legacy_event": {
+      "type": "object",
+      "description": "Rows written by earlier tooling that used an \"event\" key instead of \"type\". Kept readable; new writers must not emit this shape.",
+      "required": [
+        "event",
+        "ts"
+      ],
+      "properties": {
+        "event": {
+          "type": "string"
+        },
+        "ts": {
+          "type": "number"
+        },
+        "loss": {
+          "type": "number"
+        },
+        "stacks": {
+          "type": "integer"
+        }
+      }
+    },
+    "route": {
+      "type": "object",
+      "description": "One record per gated commit in the routing layer. decision=rollback keeps the stage on its previous checkpoint; refused means nothing was considered (verification or dimension failure).",
+      "required": [
+        "type",
+        "ts",
+        "stage_id",
+        "modality",
+        "decision",
+        "candidate",
+        "reason"
+      ],
+      "properties": {
+        "type": {
+          "const": "route"
+        },
+        "ts": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "stage_id": {
+          "type": "string"
+        },
+        "modality": {
+          "type": "string"
+        },
+        "decision": {
+          "type": "string",
+          "enum": [
+            "accepted",
+            "rollback",
+            "refused"
+          ]
+        },
+        "candidate": {
+          "type": "string"
+        },
+        "parent": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "active_after": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "parent_val": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "new_on_parent": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "gate": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "forgetting": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "Forgetting check on the parent lineage (ttb-reg forget-check). accepted, reason, checkpoint, depth, guard, worst_delta, worst_checkpoint, prior (one row per older checkpoint: checkpoint, before, after, delta). Written for every route-commit that reached the check. A rollback caused by forgetting has decision=rollback and reason starting with 'forgetting guard:' or 'forgetting check:'."
+        }
+      }
+    },
+    "export": {
+      "type": "object",
+      "description": "One record per merge-export attempt (ttb-reg merge-export). decision=refused writes no files; exported means merged.safetensors and export_manifest.json were written and verified.",
+      "required": [
+        "type",
+        "ts",
+        "stage_id",
+        "decision",
+        "reason",
+        "out_dir"
+      ],
+      "properties": {
+        "type": {
+          "const": "export"
+        },
+        "ts": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "stage_id": {
+          "type": "string"
+        },
+        "modality": {
+          "type": "string"
+        },
+        "checkpoint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "decision": {
+          "type": "string",
+          "enum": [
+            "exported",
+            "refused"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "source_sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "merged_sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "out_dir": {
+          "type": "string"
+        }
+      }
+    },
+    "qwen_step": {
+      "type": "object",
+      "description": "One record per logged LoRA step from ttb-train qwen-train (written to telemetry.jsonl). Non-finite losses are written as null with nonfinite=true, never as NaN. rollback=true means this step's optimizer update was discarded by the gradient guard.",
+      "required": [
+        "type",
+        "step",
+        "train_loss",
+        "val_loss",
+        "lr",
+        "tok_per_s",
+        "loss_scale",
+        "dtype",
+        "device",
+        "device_fallback",
+        "rollback",
+        "num_layers"
+      ],
+      "properties": {
+        "type": {
+          "const": "qwen_step"
+        },
+        "step": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "model": {
+          "type": "string"
+        },
+        "lora_r": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "train_loss": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "val_loss": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "lr": {
+          "type": "number",
+          "minimum": 0
+        },
+        "tok_per_s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "loss_scale": {
+          "type": "number",
+          "minimum": 0
+        },
+        "dtype": {
+          "type": "string",
+          "enum": [
+            "f16",
+            "f32"
+          ]
+        },
+        "device": {
+          "type": "string",
+          "description": "cuda:0 or cpu"
+        },
+        "device_fallback": {
+          "type": "boolean"
+        },
+        "rollback": {
+          "type": "boolean"
+        },
+        "skipped": {
+          "type": "boolean"
+        },
+        "skip_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "grad_norm": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "nonfinite": {
+          "type": "boolean"
+        },
+        "num_layers": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "lm_step": {
+      "type": "object",
+      "description": "One record per logged step from ttb-train lm-train (10M model). rollback=true means the update was discarded by the gradient guard.",
+      "required": [
+        "type",
+        "step",
+        "train_loss",
+        "val_loss",
+        "lr",
+        "tok_per_s",
+        "loss_scale",
+        "dtype",
+        "device",
+        "device_fallback",
+        "rollback",
+        "num_layers"
+      ],
+      "properties": {
+        "type": {
+          "const": "lm_step"
+        },
+        "step": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "train_loss": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "val_loss": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "lr": {
+          "type": "number",
+          "minimum": 0
+        },
+        "tok_per_s": {
+          "type": "number",
+          "minimum": 0
+        },
+        "loss_scale": {
+          "type": "number",
+          "minimum": 0
+        },
+        "dtype": {
+          "type": "string",
+          "enum": [
+            "f16",
+            "f32"
+          ]
+        },
+        "device": {
+          "type": "string"
+        },
+        "device_fallback": {
+          "type": "boolean"
+        },
+        "rollback": {
+          "type": "boolean"
+        },
+        "num_layers": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "vision_step": {
+      "type": "object",
+      "description": "One record per logged projector step (mymodel vision-train).",
+      "required": [
+        "type",
+        "step",
+        "train_loss",
+        "val_loss",
+        "lr",
+        "dtype",
+        "device"
+      ],
+      "properties": {
+        "type": {
+          "const": "vision_step"
+        },
+        "step": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "train_loss": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "val_loss": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "lr": {
+          "type": "number",
+          "minimum": 0
+        },
+        "dtype": {
+          "type": "string"
+        },
+        "device": {
+          "type": "string"
+        },
+        "rows_train": {
+          "type": "integer"
+        },
+        "rows_val": {
+          "type": "integer"
+        }
+      }
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/step"
+    },
+    {
+      "$ref": "#/$defs/summary"
+    },
+    {
+      "$ref": "#/$defs/filter"
+    },
+    {
+      "$ref": "#/$defs/gpu_run"
+    },
+    {
+      "$ref": "#/$defs/legacy_event"
+    },
+    {
+      "$ref": "#/$defs/route"
+    },
+    {
+      "$ref": "#/$defs/export"
+    },
+    {
+      "$ref": "#/$defs/qwen_step"
+    },
+    {
+      "$ref": "#/$defs/lm_step"
+    },
+    {
+      "$ref": "#/$defs/vision_step"
+    }
+  ]
+}

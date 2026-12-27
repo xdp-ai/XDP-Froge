@@ -1,0 +1,20 @@
+[package]
+name = "llm_core"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+# Default build stays std-only so `cargo check` works without CUDA/MSVC.
+default = []
+# Enable real candle Tensor/Autograd backend (CPU or CUDA).
+candle = ["dep:candle-core", "dep:candle-nn"]
+# Enable CUDA FP16 backend for Kaggle 2x Tesla T4 (SM 7.5, no BF16).
+cuda = ["candle", "candle-core/cuda", "candle-nn/cuda"]
+# Trainable BrainFilterStack blocks between frozen Qwen layers (experimental, off by default).
+brain_stack = ["candle"]
+# Vision bridge: projector from frozen encoder features to Qwen embeddings (stage A). Needs candle.
+vision = ["candle"]
+
+[dependencies]
+candle-core = { version = "0.11", optional = true }
+candle-nn = { version = "0.11", optional = true }

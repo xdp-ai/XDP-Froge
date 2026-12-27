@@ -1,0 +1,121 @@
+"""Automatic build helper for the MyModel Rust/CUDA native extension."""
+
+import importlib
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from . import reports
+
+
+def _detect_compute_cap() -> str:
+    env_cc = os.environ.get("CUDA_COMPUTE_CAP")
+    if env_cc:
+        return env_cc
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        if out:
+            first = out.splitlines()[0].strip().replace(".", "")
+            if first.isdigit():
+                return first
+    except Exception:
+        pass
+    return "75"
+
+
+def _find_project_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def _try_import():
+    for name in ("._backend", "._C"):
+        try:
+            return importlib.import_module(name, package="mymodel")
+        except ImportError:
+            continue
+    return None
+
+
+def ensure_backend():
+    """Return the compiled Rust extension, auto-building it if missing."""
+    mod = _try_import()
+    if mod is not None:
+        return mod
+
+    root = _find_project_root()
+    py_backend = root / "rust" / "crates" / "py_backend"
+    wheel_dir = root / "target" / "wheels"
+    has_cuda = shutil.which("nvcc") is not None
+
+    mode = "CUDA, RUST" if has_cuda else "CPU, RUST"
+    reports.info("autobuild", f"AUTO BUILD {mode} FILES ...")
+
+    if not shutil.which("cargo"):
+        reports.error(
+            "autobuild",
+            "`cargo` not found",
+            hint="Install Rust first: https://rustup.rs",
+        )
+        raise RuntimeError(
+            "[XDP-SYSTEM] - `cargo` not found. Install Rust first: https://rustup.rs"
+        )
+
+    wheel_dir.mkdir(parents=True, exist_ok=True)
+    for old in wheel_dir.glob("*.whl"):
+        old.unlink()
+
+    env = os.environ.copy()
+    env.setdefault("PYO3_USE_ABI3_FORWARD_COMPATIBILITY", "1")
+    env.setdefault("CARGO_BUILD_JOBS", "2")
+    env.setdefault("CARGO_PROFILE_RELEASE_LTO", "false")
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "maturin",
+        "build",
+        "--release",
+        "--auditwheel",
+        "skip",
+        "--out",
+        str(wheel_dir),
+    ]
+    if has_cuda:
+        env["CUDA_COMPUTE_CAP"] = _detect_compute_cap()
+        cmd += ["--features", "cuda"]
+        print(f"[XDP-SYSTEM] - Detected CUDA (SM {env['CUDA_COMPUTE_CAP']})", flush=True)
+
+    try:
+        subprocess.run(cmd, cwd=py_backend, env=env, check=True)
+    except subprocess.CalledProcessError as exc:
+        reports.capture_exception(
+            "autobuild",
+            exc,
+            hint="Check `cargo`, `maturin`, and CUDA toolkit (`nvcc`) installation.",
+        )
+        raise
+
+    # Copy the direct shared library into python/mymodel/_backend.so (links to system CUDA libs).
+    so_src = root / "target" / "release" / "libmymodel_rs.so"
+    so_dst = Path(__file__).resolve().parent / "_backend.so"
+    if so_src.exists():
+        shutil.copy2(so_src, so_dst)
+    else:
+        wheels = sorted(wheel_dir.glob("*.whl"))
+        if wheels:
+            subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-q", "--force-reinstall", str(wheels[-1])],
+                check=True,
+            )
+
+    mod = _try_import()
+    if mod is None:
+        raise RuntimeError("[XDP-SYSTEM] - Build finished but native module could not be imported.")
+
+    reports.info("autobuild", f"AUTO BUILD COMPLETE ({mode})")
+    return mod

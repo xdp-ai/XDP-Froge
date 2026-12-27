@@ -1,0 +1,20 @@
+[package]
+name = "py_backend"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "mymodel_rs"
+crate-type = ["cdylib"]
+
+[features]
+default = ["candle"]
+candle = ["rt_core/candle", "models/candle"]
+cuda = ["rt_core/cuda", "models/cuda"]
+metal = ["rt_core/metal", "models/metal"]
+
+[dependencies]
+pyo3 = { version = "0.23", features = ["extension-module"] }
+rt_core = { path = "../rt_core" }
+models = { path = "../models" }
+serde_json = "1"
