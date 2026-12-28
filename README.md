@@ -161,6 +161,7 @@ python -m unittest discover -s tests -v
 Versioned builds are published on the [Releases](https://github.com/xdp-ai/XDP-Froge/releases) page.
 
 [![Architecture diagram](https://gitdiagram.com/diagram-badge.svg)](https://gitdiagram.com/xdp-ai/xdp-froge?utm_source=readme&utm_medium=badge)
+[![Architecture diagram of xdp-ai/xdp-froge](https://gitdiagram.com/xdp-ai/xdp-froge/diagram.png)](https://gitdiagram.com/xdp-ai/xdp-froge?utm_source=readme&utm_medium=picture)
 ## License
 
 MIT
