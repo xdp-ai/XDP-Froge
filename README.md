@@ -1,3 +1,8 @@
+> [!WARNING]
+> # ⚠️ GPU REQUIRED ⚠️
+> ### An **NVIDIA GPU with the CUDA toolkit (`nvcc`)** is **mandatory** for training.
+> CPU mode is only for tests and tiny smoke runs.
+
 # XDP-Forge
 
 > *Forge open-source LLMs at Rust speed.*
@@ -7,7 +12,6 @@
 **Fast, low-VRAM LLM training & RL library — Rust backend (PyO3 + Candle), thin Python frontend.**
 Loads Hugging Face causal LMs that follow the supported Llama-style layout (`config.json` auto-detected). `train_rust` currently runs on a single device.
 
-> **GPU recommended:** real training needs an NVIDIA GPU with the CUDA toolkit (`nvcc`). CPU mode is used by the tests and small smoke runs. The CUDA path is not covered by CI.
 
 ---
 
@@ -17,7 +21,7 @@ Loads Hugging Face causal LMs that follow the supported Llama-style layout (`con
 |---|---|
 | **Purpose** | Train, fine-tune (LoRA/rsLoRA), evaluate, merge, and score open-source LLMs with low VRAM and minimal Python overhead. |
 | **Pros** | Pure-Rust training loop (no Python loop overhead) · Auto-builds Rust+CUDA on first import (`< 50 MB` wheel) · Low VRAM (`Chunked Cross-Entropy`, F16/BF16 QKV + F32 softmax/LoRA/RoPE) · Complete-state `Auto-Resume`, `grad_accum`, `AdaptiveScheduler (EMA)`, validation splits + `Early Stopping`, `NaN` stop guard, and `Reports` (`jsonl` + `summary.md`) · KV-cached greedy and top-p generation · Optional sampled GRPO fine-tuning · Architecture-agnostic (`config.json` auto-detect). |
-| **Limitations** | Single-device training (multi-GPU detection exists, DDP sync is planned) · GRPO is a small baseline with a built-in expected-text reward (10 updates, up to 8 prompts per update) · CUDA is not tested in CI · Building needs the Rust toolchain; Windows also needs Visual Studio C++ Build Tools. |
+| **Limitations** | Single-device training (multi-GPU detection exists, DDP sync is planned) · GRPO is a small baseline with a built-in expected-text reward (10 updates, up to 8 prompts per update) · Building needs the Rust toolchain; Windows also needs Visual Studio C++ Build Tools. |
 
 ---
 
