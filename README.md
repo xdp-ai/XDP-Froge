@@ -2,10 +2,12 @@
 
 > *Forge open-source LLMs at Rust speed.*
 
-**Fast, low-VRAM LLM training & RL library — Rust backend (PyO3 + Candle), thin Python frontend.**
-Supports any Hugging Face causal LM (`config.json` auto-detected) and scales across `1..N` NVIDIA GPUs with zero hardcoded device counts.
+[![CI](https://github.com/xdp-ai/XDP-Froge/actions/workflows/ci.yml/badge.svg)](https://github.com/xdp-ai/XDP-Froge/actions/workflows/ci.yml) · [Releases](https://github.com/xdp-ai/XDP-Froge/releases)
 
-> **[!CRITICAL] GPU REQUIRED:** An **NVIDIA GPU with CUDA toolkit (`nvcc`)** is **strictly required** for training (e.g. Tesla T4, L4, A100, RTX 30xx/40xx). CPU-only mode is for unit tests/syntax checks and is not suitable for real training.
+**Fast, low-VRAM LLM training & RL library — Rust backend (PyO3 + Candle), thin Python frontend.**
+Loads Hugging Face causal LMs that follow the supported Llama-style layout (`config.json` auto-detected). `train_rust` currently runs on a single device.
+
+> **GPU recommended:** real training needs an NVIDIA GPU with the CUDA toolkit (`nvcc`). CPU mode is used by the tests and small smoke runs. The CUDA path is not covered by CI.
 
 ---
 
@@ -15,7 +17,7 @@ Supports any Hugging Face causal LM (`config.json` auto-detected) and scales acr
 |---|---|
 | **Purpose** | Train, fine-tune (LoRA/rsLoRA), evaluate, merge, and score open-source LLMs with low VRAM and minimal Python overhead. |
 | **Pros** | Pure-Rust training loop (no Python loop overhead) · Auto-builds Rust+CUDA on first import (`< 50 MB` wheel) · Low VRAM (`Chunked Cross-Entropy`, F16/BF16 QKV + F32 softmax/LoRA/RoPE) · Complete-state `Auto-Resume`, `grad_accum`, `AdaptiveScheduler (EMA)`, validation splits + `Early Stopping`, `NaN` stop guard, and `Reports` (`jsonl` + `summary.md`) · KV-cached greedy and top-p generation · Optional sampled GRPO fine-tuning · Architecture-agnostic (`config.json` auto-detect). |
-| **Cons / Limitations** | Requires **NVIDIA GPU + CUDA (`nvcc`) + Rust toolchain** to build · Single-GPU execution in `train_rust` today (multi-GPU `AutoPlan` detection exists, full DDP sync is planned) · GRPO uses the built-in expected-text reward and defaults to 10 updates over at most 8 prompts per update; it is a small baseline, not a general-purpose reward-model pipeline · Windows builds need Visual Studio C++ Build Tools (Linux/Colab/Lightning recommended). |
+| **Limitations** | Single-device training (multi-GPU detection exists, DDP sync is planned) · GRPO is a small baseline with a built-in expected-text reward (10 updates, up to 8 prompts per update) · CUDA is not tested in CI · Building needs the Rust toolchain; Windows also needs Visual Studio C++ Build Tools. |
 
 ---
 
@@ -55,6 +57,21 @@ python main.py \
 `--val-data` accepts an optional `u32_le` token shard. Without it, training uses the existing 5% split for 40+ unique sequences, reserves `max(2, n/10)` sequences for 10–39, and warns/disables validation below 10. Early stopping is disabled when fewer than 10 validation sequences are available.
 
 When `data/grpo.jsonl` exists, `main.py` automatically runs sampled GRPO after supervised training; alternatively, provide `--grpo-data`. Each non-empty JSONL line must contain string fields `prompt` and `expected`. If no single file is present, the trainer also accepts aligned `data/prompts.jsonl` and `data/rewards.jsonl` files. GRPO is skipped with a log message when no reward data is found.
+
+## Checkpoints & Resume
+
+- Each `checkpoint-<step>/` holds the LoRA adapter, optimizer state and trainer state (scheduler, scaler, validation history). Running the same command again resumes from the latest valid one.
+- `best/` holds the adapter with the lowest validation loss.
+- Older checkpoints without optimizer state resume the weights only, with a warning.
+- GRPO results live in `grpo/`. `grpo/best/` holds the weights that earned the best measured reward; the weights after the final update are not scored.
+- If the supervised adapter changes, old GRPO results are moved to `grpo.stale-<time>/` (not deleted).
+- `--merge` prefers `grpo/best`, then `best`, then the latest checkpoint.
+
+---
+
+## Generation
+
+`generate_ids` (greedy) and `generate_ids_sampled` (temperature, top-p) use a KV-cache. When the context window is full, the window slides and the cache is rebuilt, so later tokens are slower.
 
 ---
 
@@ -106,10 +123,10 @@ PYTHONPATH=python python -m mymodel report
 
 - **Pure-Rust Supervised Training Loop:** `PackedShard`, `FNV-1a` dedup, `Chunked Cross-Entropy`, `grad_accum`, `AdaptiveScheduler (EMA)`, `AdamW` (`f64` norm check + grad clipping), `NaN` stop guard, atomic full-state checkpoints, validation split + `Early Stopping`, and `Auto-Resume`.
 - **Optional GRPO:** Sampled top-p response groups, reward-derived advantages, differentiable completion-token log probabilities, frozen-base KL reference, gradient clipping, and atomic optimizer/scaler checkpoints.
-- **System logs:** Console output starts with `[XDP-SYSTEM] - `; build and Python logging output is captured in `build.log`.
+- **System logs:** project log lines start with `[XDP-SYSTEM] - `; build output goes to `build.log`.
 - **Precision & Low VRAM:** `LoRA` & `RoPE` in `F32`; `Attention` scores/softmax in `F32` with `Q/K/V` in native `F16/BF16`.
 - **Extra Modules:** `rt_core::complex` (Euler, Gauss, `f64`-twiddle FFT linear convolution), `rt_core::rl` (differentiable Tensor GRPO loss + `RewardEngine`), `rt_core::vision` (`BBox`, `IoU`, `NMS`).
-- **Auto-Test CI:** `.github/workflows/ci.yml` runs `py_compile`, `cargo test`, `cargo clippy`, and wheel size check.
+- **CI:** installs Python libraries, runs all Rust and Python tests and Clippy, builds the CPU wheel, trains and resumes a tiny model, and uploads the wheel as a workflow artifact.
 
 ## Layout
 
@@ -119,8 +136,22 @@ PYTHONPATH=python python -m mymodel report
 | `rust/crates/models/` | Dynamic `ModelConfig` + `GenericCausalLM` + `ModelRegistry` |
 | `rust/crates/py_backend/` | PyO3 native module (`mymodel._backend`) |
 | `python/mymodel/` | Thin Python frontend (`_autobuild`, `reports`, `cli`, `trainer`, `models`, `rl`, `vision`) |
-| `main.py` / `main.ipynb` | Local CLI trainer / Colab-Kaggle notebook |
+| `main.py` | Local CLI trainer |
+| `rust/crates/xdp_logging/` | Shared `[XDP-SYSTEM]` logging |
+| `tests/` | Python tests for GRPO orchestration |
+| `pipeline/`, `tools/`, `dashboard/` | Older data, evaluation and reporting utilities |
 | `scripts/prepare_cpu.py` | Standalone CPU dataset prep & build helper |
+
+## Tests
+
+```bash
+cargo test --workspace
+python -m unittest discover -s tests -v
+```
+
+## Releases
+
+Versioned builds are published on the [Releases](https://github.com/xdp-ai/XDP-Froge/releases) page.
 
 ## License
 
