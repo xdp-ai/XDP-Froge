@@ -1,5 +1,9 @@
 """MyModel — PyTorch-like Python frontend backed by Rust (PyO3 + Candle)."""
 
+from .system_log import install as _install_system_logging
+
+_install_system_logging()
+
 from ._autobuild import ensure_backend
 
 ensure_backend()

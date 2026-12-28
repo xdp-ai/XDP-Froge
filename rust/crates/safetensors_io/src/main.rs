@@ -1,4 +1,5 @@
 use safetensors_io::{self as st, Sidecar, STAB};
+use xdp_logging::{eprintln, println};
 use std::{env, fs, process};
 
 fn arg(a: &[String], i: usize) -> Result<&str, String> {

@@ -33,6 +33,26 @@ class CausalLM:
     def generate_ids(self, prompt_ids, max_new_tokens: int = 64, eos_token_id=None):
         return list(self._inner.generate_ids(list(prompt_ids), max_new_tokens, eos_token_id))
 
+    def generate_ids_sampled(
+        self,
+        prompt_ids,
+        max_new_tokens: int = 64,
+        eos_token_id=None,
+        temperature: float = 1.0,
+        top_p: float = 0.9,
+        seed: int = 0,
+    ):
+        return list(
+            self._inner.generate_ids_sampled(
+                list(prompt_ids),
+                max_new_tokens,
+                eos_token_id,
+                temperature,
+                top_p,
+                seed,
+            )
+        )
+
     def inject_lora(self, targets, r: int = 8, alpha: float = 16.0) -> int:
         return self._inner.inject_lora(list(targets), r, alpha)
 
@@ -53,6 +73,33 @@ class CausalLM:
 
     def train_step(self, input_ids: Tensor, targets: Tensor, lr: float) -> float:
         return self._inner.train_step(input_ids._inner, targets._inner, lr)
+
+    def grpo_step(self, prompts, completions, advantages, lr=1e-5, kl_beta=0.02) -> float:
+        return self._inner.grpo_step(
+            [list(prompt) for prompt in prompts],
+            [list(completion) for completion in completions],
+            list(advantages),
+            lr,
+            kl_beta,
+        )
+
+    def save_optimizer_state(self, path: str) -> None:
+        self._inner.save_optimizer_state(str(path))
+
+    def load_optimizer_state(self, path: str) -> None:
+        self._inner.load_optimizer_state(str(path))
+
+    def save_scaler_state(self, path: str) -> None:
+        self._inner.save_scaler_state(str(path))
+
+    def load_scaler_state(self, path: str) -> None:
+        self._inner.load_scaler_state(str(path))
+
+    def scaler_state_json(self) -> str:
+        return self._inner.scaler_state_json()
+
+    def load_scaler_state_json(self, state: str) -> None:
+        self._inner.load_scaler_state_json(state)
 
 
 class AutoModel:

@@ -88,15 +88,24 @@ def ensure_backend():
     if has_cuda:
         env["CUDA_COMPUTE_CAP"] = _detect_compute_cap()
         cmd += ["--features", "cuda"]
-        print(f"[XDP-SYSTEM] - Detected CUDA (SM {env['CUDA_COMPUTE_CAP']})", flush=True)
+        print(f"Detected CUDA (SM {env['CUDA_COMPUTE_CAP']})", flush=True)
 
+    build_log = root / "build.log"
     try:
-        subprocess.run(cmd, cwd=py_backend, env=env, check=True)
+        with build_log.open("a", encoding="utf-8") as log_file:
+            subprocess.run(
+                cmd,
+                cwd=py_backend,
+                env=env,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                check=True,
+            )
     except subprocess.CalledProcessError as exc:
         reports.capture_exception(
             "autobuild",
             exc,
-            hint="Check `cargo`, `maturin`, and CUDA toolkit (`nvcc`) installation.",
+            hint=f"Check `cargo`, `maturin`, and CUDA toolkit (`nvcc`) installation. Build output: {build_log}",
         )
         raise
 
@@ -108,10 +117,13 @@ def ensure_backend():
     else:
         wheels = sorted(wheel_dir.glob("*.whl"))
         if wheels:
-            subprocess.run(
-                [sys.executable, "-m", "pip", "install", "-q", "--force-reinstall", str(wheels[-1])],
-                check=True,
-            )
+            with build_log.open("a", encoding="utf-8") as log_file:
+                subprocess.run(
+                    [sys.executable, "-m", "pip", "install", "-q", "--force-reinstall", str(wheels[-1])],
+                    stdout=log_file,
+                    stderr=subprocess.STDOUT,
+                    check=True,
+                )
 
     mod = _try_import()
     if mod is None:

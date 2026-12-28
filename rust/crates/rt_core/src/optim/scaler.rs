@@ -1,6 +1,8 @@
 //! Dynamic FP16 loss scaler (Tesla T4 SM 7.5 safe).
 
-#[derive(Clone, Debug)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GradScaler {
     pub scale: f64,
     pub min_scale: f64,
@@ -45,5 +47,20 @@ impl GradScaler {
                 self.good_steps = 0;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GradScaler;
+
+    #[test]
+    fn scaler_state_round_trips_growth_counter() {
+        let mut scaler = GradScaler::default();
+        scaler.update(false);
+        scaler.update(true);
+        let value = serde_json::to_value(&scaler).unwrap();
+        let restored: GradScaler = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(value, serde_json::to_value(restored).unwrap());
     }
 }

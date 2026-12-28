@@ -9,3 +9,4 @@ name = "ttb-st"
 path = "src/main.rs"
 
 [dependencies]
+xdp_logging = { path = "../xdp_logging" }

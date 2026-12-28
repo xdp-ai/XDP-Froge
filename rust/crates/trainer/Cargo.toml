@@ -19,3 +19,4 @@ brain_stack = ["llm_core/brain_stack"]
 brain = { path = "../brain" }
 safetensors_io = { path = "../safetensors_io" }
 llm_core = { path = "../llm_core" }
+xdp_logging = { path = "../xdp_logging" }

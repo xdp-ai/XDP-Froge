@@ -4,7 +4,7 @@ pub mod config;
 pub mod transformer;
 
 pub use config::ModelConfig;
-pub use transformer::GenericCausalLM;
+pub use transformer::{GenericCausalLM, KvCache};
 
 use candle_core::Var;
 use rt_core::io::load_var_builder;
@@ -14,7 +14,18 @@ use std::path::Path;
 /// Unified trait implemented by every causal language model architecture.
 pub trait CausalLM: Send {
     fn config(&self) -> &ModelConfig;
+    fn device(&self) -> Device;
     fn forward(&self, input_ids: &Tensor) -> Result<Tensor>;
+    fn forward_base(&self, input_ids: &Tensor) -> Result<Tensor> {
+        self.forward(input_ids)
+    }
+    fn new_kv_cache(&self) -> KvCache;
+    fn forward_cached(
+        &self,
+        input_ids: &Tensor,
+        cache: &mut KvCache,
+        start_pos: usize,
+    ) -> Result<Tensor>;
     fn inject_lora(&mut self, targets: &[String], r: usize, alpha: f64) -> Result<usize>;
     fn merge_lora(&mut self) -> Result<()>;
     fn trainable_vars(&self) -> Vec<Var>;

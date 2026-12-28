@@ -1,4 +1,5 @@
 use memory::{build, build_child_budgeted, query, sample, stats};
+use xdp_logging::{eprintln, println};
 
 /// Removes `--name value` from the argument list and returns the value.
 fn take_flag(a: &mut Vec<String>, name: &str) -> Result<Option<String>, String> {

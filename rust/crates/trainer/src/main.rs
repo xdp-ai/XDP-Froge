@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use xdp_logging::{eprintln, println};
 
 fn flag<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
     args.iter().position(|x| x == key).and_then(|i| args.get(i + 1)).map(String::as_str)

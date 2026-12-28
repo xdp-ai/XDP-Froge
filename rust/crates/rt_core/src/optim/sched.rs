@@ -1,6 +1,8 @@
 //! Learning rate schedulers.
 
-#[derive(Clone, Debug)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CosineScheduler {
     pub peak_lr: f64,
     pub min_lr: f64,
@@ -37,7 +39,7 @@ impl CosineScheduler {
 /// - Exponential Moving Average (EMA) of loss to filter mini-batch noise
 /// - Best-EMA tracking with patience/cooldown decay (plateau response)
 /// - Loss-spike damping when `loss > spike_ratio * ema_loss`
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AdaptiveScheduler {
     pub cur_lr: f64,
     pub peak_lr: f64,
@@ -129,5 +131,20 @@ impl AdaptiveScheduler {
             self.bad_steps = 0;
         }
         (self.cur_lr, ema, "ok")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AdaptiveScheduler;
+
+    #[test]
+    fn adaptive_scheduler_state_round_trips_all_controller_fields() {
+        let mut scheduler = AdaptiveScheduler::new(1e-3, 1e-5, 2);
+        scheduler.observe(0, 2.0);
+        scheduler.observe(1, 2.1);
+        let value = serde_json::to_value(&scheduler).unwrap();
+        let restored: AdaptiveScheduler = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(value, serde_json::to_value(restored).unwrap());
     }
 }

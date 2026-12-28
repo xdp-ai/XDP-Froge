@@ -2,10 +2,13 @@
 
 import json
 import math
+import os
 import shutil
 import time
 from pathlib import Path
+from typing import Optional
 from .optim import CosineScheduler
+from .system_log import system_log
 
 
 def train_loop(
@@ -101,11 +104,13 @@ def train(
     save_every: int = 50,
     log_every: int = 1,
     target_tokens_per_step: int = 4096,
+    val_data_path: Optional[str] = None,
+    grpo_data_path: Optional[str] = None,
 ) -> str:
     """Run the 100% pure-Rust automated training loop (`mymodel._C.train_rust`)."""
     from . import _backend as _C
 
-    return _C.train_rust(
+    telemetry = _C.train_rust(
         str(model_dir),
         str(data_path),
         str(out_dir),
@@ -121,4 +126,295 @@ def train(
         save_every,
         log_every,
         target_tokens_per_step,
+        str(val_data_path) if val_data_path is not None else None,
     )
+    run_grpo(
+        model_dir=model_dir,
+        out_dir=out_dir,
+        data_path=grpo_data_path,
+        lora_r=lora_r,
+        lora_alpha=lora_alpha,
+    )
+    return telemetry
+
+
+def _read_jsonl(path: Path):
+    rows = []
+    with path.open(encoding="utf-8") as source:
+        for line_number, line in enumerate(source, 1):
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if isinstance(row, str):
+                row = {"prompt": row}
+            if not isinstance(row, dict):
+                raise ValueError(f"{path}:{line_number}: expected a JSON object or string")
+            rows.append(row)
+    return rows
+
+
+def _grpo_examples(data_path):
+    if data_path is not None:
+        path = Path(data_path)
+        if not path.is_file():
+            system_log(f"GRPO skipped: dataset not found: {path}", "WARNING")
+            return []
+        rows = _read_jsonl(path)
+    else:
+        path = Path("data/grpo.jsonl")
+        prompts_path = Path("data/prompts.jsonl")
+        rewards_path = Path("data/rewards.jsonl")
+        if path.is_file():
+            rows = _read_jsonl(path)
+        elif prompts_path.is_file() and rewards_path.is_file():
+            prompts = _read_jsonl(prompts_path)
+            rewards = _read_jsonl(rewards_path)
+            if len(prompts) != len(rewards):
+                raise ValueError("data/prompts.jsonl and data/rewards.jsonl must have equal rows")
+            rows = [
+                {
+                    "prompt": prompt.get("prompt") if isinstance(prompt, dict) else prompt,
+                    "expected": (
+                        reward.get("expected", reward.get("reward", reward.get("prompt")))
+                        if isinstance(reward, dict)
+                        else reward
+                    ),
+                }
+                for prompt, reward in zip(prompts, rewards)
+            ]
+        else:
+            system_log(
+                "GRPO skipped: provide data/grpo.jsonl or both data/prompts.jsonl and data/rewards.jsonl"
+            )
+            return []
+    examples = []
+    for index, row in enumerate(rows, 1):
+        prompt = row.get("prompt")
+        expected = row.get("expected")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError(f"GRPO example {index} requires a non-empty string 'prompt'")
+        if not isinstance(expected, str):
+            raise ValueError(f"GRPO example {index} requires a string 'expected'")
+        examples.append((prompt, expected))
+    return examples
+
+
+def _latest_adapter(out_dir: Path):
+    best = out_dir / "best" / "adapter.safetensors"
+    if best.is_file():
+        return best
+    checkpoints = []
+    if out_dir.is_dir():
+        for path in out_dir.iterdir():
+            if path.is_dir() and path.name.startswith("checkpoint-"):
+                try:
+                    step = int(path.name.split("-", 1)[1])
+                except ValueError:
+                    continue
+                adapter = path / "adapter.safetensors"
+                if adapter.is_file():
+                    checkpoints.append((step, adapter))
+    return max(checkpoints, default=(0, None), key=lambda item: item[0])[1]
+
+
+def _save_grpo_checkpoint(model, checkpoint_root, step, state):
+    checkpoint = checkpoint_root / f"checkpoint-{step}"
+    staging = checkpoint_root / f".checkpoint-{step}.tmp-{os.getpid()}-{time.time_ns()}"
+    backup = checkpoint_root / f".checkpoint-{step}.backup-{os.getpid()}"
+    staging.mkdir(parents=True, exist_ok=False)
+    try:
+        model.save_lora_safetensors(str(staging / "adapter.safetensors"))
+        model.save_optimizer_state(str(staging / "optimizer.safetensors"))
+        state["scaler"] = json.loads(model.scaler_state_json())
+        (staging / "trainer_state.json").write_text(
+            json.dumps(state, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        if backup.exists():
+            shutil.rmtree(backup)
+        if checkpoint.exists():
+            os.replace(checkpoint, backup)
+        try:
+            os.replace(staging, checkpoint)
+        except OSError:
+            if backup.exists():
+                os.replace(backup, checkpoint)
+            raise
+        if backup.exists():
+            shutil.rmtree(backup)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging)
+
+
+def run_grpo(
+    model_dir: str,
+    out_dir: str,
+    data_path: str = None,
+    lora_r: int = 8,
+    lora_alpha: float = 16.0,
+    group_size: int = 4,
+    max_prompts: int = 8,
+    grpo_steps: int = 10,
+    max_new_tokens: int = 64,
+    learning_rate: float = 1e-5,
+    kl_beta: float = 0.02,
+):
+    """Run one sampled, reward-normalized GRPO update when prompt/reward data exists."""
+    examples = _grpo_examples(data_path)
+    if not examples:
+        system_log("GRPO skipped: no prompt/reward examples were found", "WARNING")
+        return None
+    if group_size < 2:
+        raise ValueError("GRPO group_size must be at least 2")
+    if grpo_steps < 1:
+        raise ValueError("grpo_steps must be at least 1")
+
+    from transformers import AutoTokenizer
+    from .cluster import detect_gpus
+    from .models import AutoModel
+    from .rl import compute_advantages, score_response
+
+    root = Path(out_dir)
+    grpo_root = root / "grpo"
+    checkpoint_root = grpo_root / "checkpoints"
+    checkpoint_root.mkdir(parents=True, exist_ok=True)
+    tokenizer = AutoTokenizer.from_pretrained(str(model_dir))
+    gpu_count = len(detect_gpus())
+    device = "cuda" if gpu_count else "cpu"
+    dtype = "f16" if gpu_count else "f32"
+    model = AutoModel.from_pretrained(str(model_dir), dtype=dtype, device=device)
+    targets = ["q_proj", "k_proj", "v_proj", "o_proj"]
+    model.inject_lora(targets, r=lora_r, alpha=lora_alpha)
+
+    checkpoints = []
+    for path in checkpoint_root.iterdir():
+        if path.is_dir() and path.name.startswith("checkpoint-"):
+            try:
+                step = int(path.name.split("-", 1)[1])
+            except ValueError:
+                continue
+            if (path / "adapter.safetensors").is_file():
+                checkpoints.append((step, path))
+    if checkpoints:
+        step, checkpoint = max(checkpoints, key=lambda item: item[0])
+        model.load_lora_safetensors(str(checkpoint / "adapter.safetensors"))
+    else:
+        adapter = _latest_adapter(root)
+        if adapter is None:
+            raise FileNotFoundError(f"no trained LoRA adapter found under {root}")
+        model.load_lora_safetensors(str(adapter))
+        step = 0
+        checkpoint = None
+
+    model.init_adamw(lr=learning_rate)
+    best_reward = float("-inf")
+    if checkpoint is not None:
+        state_path = checkpoint / "trainer_state.json"
+        optimizer_path = checkpoint / "optimizer.safetensors"
+        scaler_path = checkpoint / "scaler.json"
+        if state_path.is_file() and optimizer_path.is_file():
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            if state.get("step") != step:
+                raise ValueError(f"invalid GRPO trainer state in {checkpoint}")
+            model.load_optimizer_state(str(optimizer_path))
+            if "scaler" in state:
+                model.load_scaler_state_json(json.dumps(state["scaler"]))
+            elif scaler_path.is_file():
+                model.load_scaler_state(str(scaler_path))
+            best_reward = state.get("best_reward", best_reward)
+        else:
+            step = 0
+            system_log(
+                f"GRPO checkpoint {checkpoint} lacks optimizer state; resuming weights with a fresh optimizer",
+                "WARNING",
+            )
+
+    if step >= grpo_steps:
+        system_log(f"GRPO already completed {step} update(s)")
+        return checkpoint
+
+    prompts = []
+    completions = []
+    advantages = []
+    rewards = []
+    eos_id = tokenizer.eos_token_id
+    for example_index, (prompt, expected) in enumerate(examples[:max_prompts]):
+        prompt_ids = tokenizer.encode(prompt, add_special_tokens=True)
+        if not prompt_ids:
+            raise ValueError(f"tokenizer produced an empty prompt for example {example_index + 1}")
+        group_completions = []
+        group_rewards = []
+        for sample_index in range(group_size):
+            generated = model.generate_ids_sampled(
+                prompt_ids,
+                max_new_tokens=max_new_tokens,
+                eos_token_id=eos_id,
+                temperature=0.8,
+                top_p=0.9,
+                seed=(step + 1) * 1_000_003 + example_index * group_size + sample_index + 1,
+            )
+            completion = generated[len(prompt_ids) :]
+            if not completion:
+                continue
+            text = tokenizer.decode(completion, skip_special_tokens=True)
+            score = score_response(text, expected)["total_reward"]
+            group_completions.append(completion)
+            group_rewards.append(score)
+        if not group_completions:
+            continue
+        group_advantages = compute_advantages(group_rewards)
+        for completion, advantage, reward in zip(
+            group_completions, group_advantages, group_rewards
+        ):
+            prompts.append(prompt_ids)
+            completions.append(completion)
+            advantages.append(advantage)
+            rewards.append(reward)
+
+    if not completions:
+        raise RuntimeError("GRPO generated no non-empty completions")
+    loss = model.grpo_step(prompts, completions, advantages, learning_rate, kl_beta)
+    average_reward = sum(rewards) / len(rewards)
+    step += 1
+    state = {
+        "step": step,
+        "total_steps": grpo_steps,
+        "learning_rate": learning_rate,
+        "kl_beta": kl_beta,
+        "group_size": group_size,
+        "max_prompts": max_prompts,
+        "loss": loss,
+        "average_reward": average_reward,
+        "best_reward": max(best_reward, average_reward),
+    }
+    saved_checkpoint = _save_grpo_checkpoint(model, checkpoint_root, step, state)
+    if average_reward > best_reward:
+        best_dir = grpo_root / "best"
+        best_dir.mkdir(parents=True, exist_ok=True)
+        best_tmp = best_dir / f".adapter-{os.getpid()}.tmp"
+        model.save_lora_safetensors(str(best_tmp))
+        os.replace(best_tmp, best_dir / "adapter.safetensors")
+        (best_dir / "trainer_state.json").write_text(
+            json.dumps(state, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    system_log(
+        f"GRPO step {step}: examples={len(completions)}, reward={average_reward:.4f}, loss={loss:.4f}"
+    )
+    if step < grpo_steps:
+        del model
+        return run_grpo(
+            model_dir=model_dir,
+            out_dir=out_dir,
+            data_path=data_path,
+            lora_r=lora_r,
+            lora_alpha=lora_alpha,
+            group_size=group_size,
+            max_prompts=max_prompts,
+            grpo_steps=grpo_steps,
+            max_new_tokens=max_new_tokens,
+            learning_rate=learning_rate,
+            kl_beta=kl_beta,
+        )
+    return saved_checkpoint

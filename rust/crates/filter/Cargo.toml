@@ -10,3 +10,4 @@ path = "src/main.rs"
 
 [dependencies]
 brain = { path = "../brain" }
+xdp_logging = { path = "../xdp_logging" }

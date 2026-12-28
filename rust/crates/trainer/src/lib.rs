@@ -3,6 +3,7 @@ use safetensors_io::{self as st, Sidecar, Tensor, STAB};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::time::Instant;
+use xdp_logging::{println, warn};
 
 fn es<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
@@ -852,7 +853,7 @@ impl Run {
                 }
             }
             self.gc = new_gc;
-            eprintln!("[GROW] step={} stacks={}->{}, dim={}", self.step, before, after, self.dim);
+            println!("[GROW] step={} stacks={}->{}, dim={}", self.step, before, after, self.dim);
         }
 
         let lr = self.cfg.lr;
@@ -955,8 +956,8 @@ impl Run {
             }
             None => {
                 if self.cfg.max_rss_mb > 0.0 && !self.rss_warned {
-                    eprintln!(
-                        "WARNING: --max-rss-mb={} requested but RSS is not measurable on this platform; the cap is NOT enforced",
+                    warn!(
+                        "--max-rss-mb={} requested but RSS is not measurable on this platform; the cap is NOT enforced",
                         self.cfg.max_rss_mb
                     );
                 }

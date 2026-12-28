@@ -14,8 +14,8 @@ Supports any Hugging Face causal LM (`config.json` auto-detected) and scales acr
 | Aspect | Summary |
 |---|---|
 | **Purpose** | Train, fine-tune (LoRA/rsLoRA), evaluate, merge, and score open-source LLMs with low VRAM and minimal Python overhead. |
-| **Pros** | Pure-Rust training loop (no Python loop overhead) · Auto-builds Rust+CUDA on first import (`< 50 MB` wheel) · Low VRAM (`Chunked Cross-Entropy`, F16/BF16 QKV + F32 softmax/LoRA/RoPE) · Built-in `Auto-Resume`, `grad_accum`, `AdaptiveScheduler (EMA)`, 5% `val` split + `Early Stopping`, `NaN` stop guard, and `Reports` (`jsonl` + `summary.md`) · Architecture-agnostic (`config.json` auto-detect). |
-| **Cons / Limitations** | Requires **NVIDIA GPU + CUDA (`nvcc`) + Rust toolchain** to build · Single-GPU execution in `train_rust` today (multi-GPU `AutoPlan` detection exists, full DDP sync is planned) · No `KV-Cache` decoding yet (`generate_ids` recomputes context) · Full online GRPO training loop is not wired yet (differentiable loss + `RewardEngine` are ready & unit-tested) · Windows builds need Visual Studio C++ Build Tools (Linux/Colab/Lightning recommended). |
+| **Pros** | Pure-Rust training loop (no Python loop overhead) · Auto-builds Rust+CUDA on first import (`< 50 MB` wheel) · Low VRAM (`Chunked Cross-Entropy`, F16/BF16 QKV + F32 softmax/LoRA/RoPE) · Complete-state `Auto-Resume`, `grad_accum`, `AdaptiveScheduler (EMA)`, validation splits + `Early Stopping`, `NaN` stop guard, and `Reports` (`jsonl` + `summary.md`) · KV-cached greedy and top-p generation · Optional sampled GRPO fine-tuning · Architecture-agnostic (`config.json` auto-detect). |
+| **Cons / Limitations** | Requires **NVIDIA GPU + CUDA (`nvcc`) + Rust toolchain** to build · Single-GPU execution in `train_rust` today (multi-GPU `AutoPlan` detection exists, full DDP sync is planned) · GRPO uses the built-in expected-text reward and defaults to 10 updates over at most 8 prompts per update; it is a small baseline, not a general-purpose reward-model pipeline · Windows builds need Visual Studio C++ Build Tools (Linux/Colab/Lightning recommended). |
 
 ---
 
@@ -47,8 +47,14 @@ Edit `DATASETS = [...]` in `main.py` (accepts **Hugging Face IDs** or **local `.
 python main.py \
   --model dphn/Dolphin3.0-Llama3.2-1B \
   --datasets oi-uae/cyber-security path/to/local.jsonl \
+  --val-data path/to/validation.bin \
+  --grpo-data data/grpo.jsonl \
   --steps 3000 --seq-len 256 --lr 1e-4 --merge
 ```
+
+`--val-data` accepts an optional `u32_le` token shard. Without it, training uses the existing 5% split for 40+ unique sequences, reserves `max(2, n/10)` sequences for 10–39, and warns/disables validation below 10. Early stopping is disabled when fewer than 10 validation sequences are available.
+
+When `data/grpo.jsonl` exists, `main.py` automatically runs sampled GRPO after supervised training; alternatively, provide `--grpo-data`. Each non-empty JSONL line must contain string fields `prompt` and `expected`. If no single file is present, the trainer also accepts aligned `data/prompts.jsonl` and `data/rewards.jsonl` files. GRPO is skipped with a log message when no reward data is found.
 
 ---
 
@@ -62,7 +68,7 @@ print(mm.detect_gpus())                        # 0..N GPUs
 print(mm.auto_plan(seq_len=256))               # auto dtype / grad_accum / micro_bs
 
 # Pure-Rust training (PackedShard + Dedup + grad_accum + Val/EarlyStop + NaN guard + Auto-Resume)
-mm.train("models/base_model", "data/train.bin", out_dir="runs/exp1", steps=None, save_every=100)
+mm.train("models/base_model", "data/train.bin", out_dir="runs/exp1", steps=None, save_every=100, val_data_path="data/val.bin")
 
 # Load, merge LoRA, and export safetensors
 m = mm.AutoModel.from_pretrained("models/base_model", dtype="f16", device="cuda")
@@ -89,6 +95,7 @@ mm.reports.generate_summary()
 ```bash
 PYTHONPATH=python python -m mymodel doctor
 PYTHONPATH=python python -m mymodel train --model models/base_model --data data/train.bin --out runs/exp1
+PYTHONPATH=python python -m mymodel train-grpo --model models/base_model --out runs/exp1
 PYTHONPATH=python python -m mymodel merge --base models/base_model --adapter runs/exp1/best/adapter.safetensors --out models/merged
 PYTHONPATH=python python -m mymodel report
 ```
@@ -97,7 +104,9 @@ PYTHONPATH=python python -m mymodel report
 
 ## Key Features
 
-- **100% Pure-Rust Training Loop:** `PackedShard`, `FNV-1a` dedup, `Chunked Cross-Entropy`, `grad_accum`, `AdaptiveScheduler (EMA)`, `AdamW` (`f64` norm check + grad clipping), `NaN` stop guard, rolling `adapter.safetensors`, automatic 5% `val` split + `Early Stopping`, and `Auto-Resume`.
+- **Pure-Rust Supervised Training Loop:** `PackedShard`, `FNV-1a` dedup, `Chunked Cross-Entropy`, `grad_accum`, `AdaptiveScheduler (EMA)`, `AdamW` (`f64` norm check + grad clipping), `NaN` stop guard, atomic full-state checkpoints, validation split + `Early Stopping`, and `Auto-Resume`.
+- **Optional GRPO:** Sampled top-p response groups, reward-derived advantages, differentiable completion-token log probabilities, frozen-base KL reference, gradient clipping, and atomic optimizer/scaler checkpoints.
+- **System logs:** Console output starts with `[XDP-SYSTEM] - `; build and Python logging output is captured in `build.log`.
 - **Precision & Low VRAM:** `LoRA` & `RoPE` in `F32`; `Attention` scores/softmax in `F32` with `Q/K/V` in native `F16/BF16`.
 - **Extra Modules:** `rt_core::complex` (Euler, Gauss, `f64`-twiddle FFT linear convolution), `rt_core::rl` (differentiable Tensor GRPO loss + `RewardEngine`), `rt_core::vision` (`BBox`, `IoU`, `NMS`).
 - **Auto-Test CI:** `.github/workflows/ci.yml` runs `py_compile`, `cargo test`, `cargo clippy`, and wheel size check.
