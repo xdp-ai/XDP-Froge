@@ -2,6 +2,9 @@
 > # ⚠️ GPU REQUIRED ⚠️
 > ### An **NVIDIA GPU with the CUDA toolkit (`nvcc`)** is **mandatory** for training.
 > CPU mode is only for tests and tiny smoke runs.
+> Website : https://xdp-froge.netlify.app/
+
+
 
 # XDP-Forge
 
