@@ -39,11 +39,14 @@ jobs:
             python/mymodel/*.py \
             pipeline/backends/rust_backend.py
 
-      - name: Run Rust unit tests (rt_core + models)
-        run: cargo test -p rt_core -p models --lib
+      - name: Run Rust unit tests
+        run: cargo test -p rt_core -p models -p py_backend --lib
+
+      - name: Run Python tests
+        run: python -m unittest discover -s tests -v
 
       - name: Run Cargo Clippy
-        run: cargo clippy -p rt_core -p models --all-targets
+        run: cargo clippy -p rt_core -p models -p py_backend --all-targets
 
       - name: Install maturin
         run: python -m pip install --upgrade pip maturin

@@ -329,7 +329,7 @@ pub fn run_lm_train(cfg: &LmTrainConfig) -> Result<(), String> {
         let skipped = skip_reason.is_some();
         scaler.update(skipped);
         if let Some(reason) = skip_reason {
-            eprintln!("[GUARD] lm step {}: update skipped ({reason})", step + 1);
+            xdp_logging::warn!("[GUARD] lm step {}: update skipped ({reason})", step + 1);
         }
 
         let next_step = step + 1;
@@ -374,7 +374,7 @@ pub fn run_lm_train(cfg: &LmTrainConfig) -> Result<(), String> {
                 spec.num_layers
             );
             tel.write_all(line.as_bytes()).map_err(|e| format!("write telemetry: {e}"))?;
-            print!("{line}");
+            xdp_logging::print!("{line}");
         }
 
         if next_step % cfg.save_every == 0 || next_step == end_step {

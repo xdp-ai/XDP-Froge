@@ -9,6 +9,7 @@ members = [
     "rust/crates/rt_core",
     "rust/crates/models",
     "rust/crates/py_backend",
+    "rust/crates/xdp_logging",
 ]
 resolver = "2"
 

@@ -36,6 +36,8 @@ def cmd_train(args):
             lora_r=args.lora_r,
             lora_alpha=args.lora_alpha,
             save_every=args.save_every,
+            val_data_path=args.val_data,
+            grpo_data_path=args.grpo_data,
         )
         reports.info("train", f"Training completed. Telemetry: {tele}")
     except KeyboardInterrupt:
@@ -54,6 +56,19 @@ def cmd_report(_args):
     summary = reports.generate_summary()
     print(f"[XDP-REPORT] Summary generated -> {summary}")
     print(Path(summary).read_text(encoding="utf-8"))
+
+
+def cmd_train_grpo(args):
+    from .trainer import run_grpo
+
+    run_grpo(
+        model_dir=args.model,
+        out_dir=args.out,
+        data_path=args.data,
+        lora_r=args.lora_r,
+        lora_alpha=args.lora_alpha,
+        grpo_steps=args.steps,
+    )
 
 
 def cmd_merge(args):
@@ -96,6 +111,8 @@ def main():
     p_train = sub.add_parser("train", help="Run automated pure-Rust training (with Auto-Resume & NaN guard)")
     p_train.add_argument("--model", required=True, help="Base model directory")
     p_train.add_argument("--data", required=True, help="u32_le .bin token shard")
+    p_train.add_argument("--val-data", default=None, help="Optional separate u32_le validation shard")
+    p_train.add_argument("--grpo-data", default=None, help="GRPO JSONL path (auto-detects data/grpo.jsonl)")
     p_train.add_argument("--out", default="runs/auto", help="Output directory")
     p_train.add_argument("--steps", type=int, default=0, help="0 = auto from shard size")
     p_train.add_argument("--seq-len", type=int, default=512)
@@ -104,6 +121,15 @@ def main():
     p_train.add_argument("--lora-alpha", type=float, default=16.0)
     p_train.add_argument("--save-every", type=int, default=100)
     p_train.set_defaults(func=cmd_train)
+
+    p_grpo = sub.add_parser("train-grpo", help="Run sampled GRPO updates on a trained adapter")
+    p_grpo.add_argument("--model", required=True, help="Base model directory")
+    p_grpo.add_argument("--data", default=None, help="GRPO JSONL file; auto-detects default data files")
+    p_grpo.add_argument("--out", default="runs/auto", help="Training output directory")
+    p_grpo.add_argument("--steps", type=int, default=10, help="Number of GRPO updates")
+    p_grpo.add_argument("--lora-r", type=int, default=8)
+    p_grpo.add_argument("--lora-alpha", type=float, default=16.0)
+    p_grpo.set_defaults(func=cmd_train_grpo)
 
     p_merge = sub.add_parser("merge", help="Merge LoRA adapter.safetensors into base model")
     p_merge.add_argument("--base", required=True, help="Base model directory")

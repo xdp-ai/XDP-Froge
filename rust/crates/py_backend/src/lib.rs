@@ -6,6 +6,7 @@ use pyo3::prelude::*;
 use rt_core::optim::{AdamW, AdaptiveScheduler, CosineScheduler, GradScaler};
 use rt_core::{DType, Device, RtError, Tensor};
 use std::path::Path;
+use xdp_logging::{error, println, warn};
 
 fn to_py_err(err: RtError) -> PyErr {
     let msg = err.to_string();
@@ -28,6 +29,141 @@ fn to_py_err(err: RtError) -> PyErr {
         "Hint: Check `nvidia-smi` and run with a smaller `seq_len` or `steps=1` to isolate the issue."
     };
     PyRuntimeError::new_err(format!("{msg}\n{hint}"))
+}
+
+fn sample_token(logits: &candle_core::Tensor, temperature: f64, top_p: f64, rng: &mut u64) -> PyResult<u32> {
+    if !temperature.is_finite() || temperature <= 0.0 {
+        return Err(PyRuntimeError::new_err("temperature must be finite and > 0"));
+    }
+    if !top_p.is_finite() || !(0.0..=1.0).contains(&top_p) || top_p == 0.0 {
+        return Err(PyRuntimeError::new_err("top_p must be in (0, 1]"));
+    }
+    let cpu_logits = logits
+        .to_dtype(candle_core::DType::F32)
+        .and_then(|tensor| tensor.to_device(&candle_core::Device::Cpu))
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    let values = cpu_logits
+        .to_vec1::<f32>()
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    if values.is_empty() || values.iter().any(|value| !value.is_finite()) {
+        return Err(PyRuntimeError::new_err("sampling logits are empty or non-finite"));
+    }
+    let max = values.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let mut probabilities: Vec<(usize, f64)> = values
+        .iter()
+        .enumerate()
+        .map(|(id, value)| (id, ((*value as f64 - max) / temperature).exp()))
+        .collect();
+    let denominator = probabilities.iter().map(|(_, p)| p).sum::<f64>();
+    if !denominator.is_finite() || denominator <= 0.0 {
+        return Err(PyRuntimeError::new_err("sampling probability normalization failed"));
+    }
+    for (_, probability) in &mut probabilities {
+        *probability /= denominator;
+    }
+    probabilities.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut kept = Vec::new();
+    let mut cumulative = 0.0;
+    for (id, probability) in probabilities {
+        kept.push((id, probability));
+        cumulative += probability;
+        if cumulative >= top_p {
+            break;
+        }
+    }
+    let total = kept.iter().map(|(_, probability)| probability).sum::<f64>();
+    let fallback = kept.first().map(|(id, _)| *id).unwrap_or(0);
+    *rng ^= *rng << 13;
+    *rng ^= *rng >> 7;
+    *rng ^= *rng << 17;
+    let mut draw = (*rng as f64 / u64::MAX as f64) * total;
+    for (id, probability) in kept {
+        if draw < probability {
+            return Ok(id as u32);
+        }
+        draw -= probability;
+    }
+    Ok(fallback as u32)
+}
+
+fn generate(
+    model: &dyn CausalLM,
+    prompt_ids: Vec<u32>,
+    max_new_tokens: usize,
+    eos_token_id: Option<u32>,
+    sampling: Option<(f64, f64, u64)>,
+) -> PyResult<Vec<u32>> {
+    if prompt_ids.is_empty() {
+        return Err(PyRuntimeError::new_err("prompt_ids cannot be empty"));
+    }
+    if let Some((temperature, top_p, _)) = sampling {
+        if !temperature.is_finite() || temperature <= 0.0 {
+            return Err(PyRuntimeError::new_err("temperature must be finite and > 0"));
+        }
+        if !top_p.is_finite() || !(0.0..=1.0).contains(&top_p) || top_p == 0.0 {
+            return Err(PyRuntimeError::new_err("top_p must be in (0, 1]"));
+        }
+    }
+    let mut tokens = prompt_ids;
+    let max_ctx = model.config().max_position_embeddings;
+    let context = tokens[tokens.len().saturating_sub(max_ctx)..].to_vec();
+    let mut cache = model.new_kv_cache();
+    let x = Tensor::from_u32(context.clone(), &[1, context.len()], model.device())
+        .map_err(to_py_err)?;
+    let mut logits = model
+        .forward_cached(&x, &mut cache, 0)
+        .map_err(to_py_err)?;
+    let mut rng = sampling.map(|(_, _, seed)| {
+        if seed == 0 {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos() as u64)
+                .unwrap_or(0x9e3779b97f4a7c15)
+                | 1
+        } else {
+            seed
+        }
+    });
+    for _ in 0..max_new_tokens {
+        let (_batch, seq_len, vocab) = logits.inner.dims3().map_err(|error| to_py_err(error.into()))?;
+        let last_logits = logits
+            .inner
+            .narrow(1, seq_len - 1, 1)
+            .and_then(|tensor| tensor.reshape((vocab,)))
+            .and_then(|tensor| tensor.to_dtype(candle_core::DType::F32))
+            .map_err(|error| to_py_err(error.into()))?;
+        let next_id = match sampling {
+            Some((temperature, top_p, _)) => {
+                sample_token(
+                    &last_logits,
+                    temperature,
+                    top_p,
+                    rng.as_mut().expect("sampling initializes an RNG state"),
+                )?
+            }
+            None => last_logits
+                .argmax(0)
+                .and_then(|tensor| tensor.to_scalar::<u32>())
+                .map_err(|error| to_py_err(error.into()))?,
+        };
+        tokens.push(next_id);
+        if Some(next_id) == eos_token_id {
+            break;
+        }
+        let input = if cache.seq_len >= max_ctx {
+            // Context is full: slide the window and rebuild the cache.
+            cache = model.new_kv_cache();
+            let window = tokens[tokens.len() - max_ctx..].to_vec();
+            Tensor::from_u32(window, &[1, max_ctx], model.device()).map_err(to_py_err)?
+        } else {
+            Tensor::from_u32(vec![next_id], &[1, 1], model.device()).map_err(to_py_err)?
+        };
+        let start_pos = cache.seq_len;
+        logits = model
+            .forward_cached(&input, &mut cache, start_pos)
+            .map_err(to_py_err)?;
+    }
+    Ok(tokens)
 }
 
 #[pyclass(name = "Device")]
@@ -283,51 +419,32 @@ impl PyModel {
         max_new_tokens: usize,
         eos_token_id: Option<u32>,
     ) -> PyResult<Vec<u32>> {
-        if prompt_ids.is_empty() {
-            return Err(PyRuntimeError::new_err("prompt_ids cannot be empty"));
-        }
-        let dev = self
-            .inner
-            .trainable_vars()
-            .first()
-            .map(|v| {
-                let d = v.as_tensor().device();
-                if d.is_cuda() {
-                    Device::Cuda(0)
-                } else if d.is_metal() {
-                    Device::Metal(0)
-                } else {
-                    Device::Cpu
-                }
-            })
-            .unwrap_or(Device::Cpu);
+        generate(
+            self.inner.as_ref(),
+            prompt_ids,
+            max_new_tokens,
+            eos_token_id,
+            None,
+        )
+    }
 
-        let mut tokens = prompt_ids;
-        let max_ctx = self.inner.config().max_position_embeddings;
-
-        for _ in 0..max_new_tokens {
-            let start = tokens.len().saturating_sub(max_ctx);
-            let ctx = tokens[start..].to_vec();
-            let seq_len = ctx.len();
-            let x = Tensor::from_u32(ctx, &[1, seq_len], dev).map_err(to_py_err)?;
-            let logits = self.inner.forward(&x).map_err(to_py_err)?;
-            let (_b, s, vocab) = logits.inner.dims3().map_err(|e| to_py_err(e.into()))?;
-            let last_logits = logits
-                .inner
-                .narrow(1, s - 1, 1)
-                .and_then(|t| t.reshape((vocab,)))
-                .and_then(|t| t.to_dtype(rt_core::DType::F32.to_candle()))
-                .map_err(|e| to_py_err(e.into()))?;
-            let next_id = last_logits
-                .argmax(0)
-                .and_then(|t| t.to_scalar::<u32>())
-                .map_err(|e| to_py_err(e.into()))?;
-            tokens.push(next_id);
-            if Some(next_id) == eos_token_id {
-                break;
-            }
-        }
-        Ok(tokens)
+    #[pyo3(signature = (prompt_ids, max_new_tokens=64, eos_token_id=None, temperature=1.0, top_p=0.9, seed=0))]
+    fn generate_ids_sampled(
+        &self,
+        prompt_ids: Vec<u32>,
+        max_new_tokens: usize,
+        eos_token_id: Option<u32>,
+        temperature: f64,
+        top_p: f64,
+        seed: u64,
+    ) -> PyResult<Vec<u32>> {
+        generate(
+            self.inner.as_ref(),
+            prompt_ids,
+            max_new_tokens,
+            eos_token_id,
+            Some((temperature, top_p, seed)),
+        )
     }
 
     #[pyo3(signature = (targets, r=8, alpha=16.0))]
@@ -389,6 +506,215 @@ impl PyModel {
         self.scaler.update(found_inf);
         Ok(loss_val)
     }
+
+    fn grpo_step(
+        &mut self,
+        prompts: Vec<Vec<u32>>,
+        completions: Vec<Vec<u32>>,
+        advantages: Vec<f32>,
+        lr: f64,
+        kl_beta: f64,
+    ) -> PyResult<f32> {
+        if prompts.is_empty()
+            || prompts.len() != completions.len()
+            || prompts.len() != advantages.len()
+        {
+            return Err(PyRuntimeError::new_err(
+                "GRPO prompts, completions, and advantages must have equal non-zero lengths",
+            ));
+        }
+        if !lr.is_finite() || lr <= 0.0 || !kl_beta.is_finite() || kl_beta < 0.0 {
+            return Err(PyRuntimeError::new_err(
+                "GRPO learning rate must be positive and kl_beta non-negative",
+            ));
+        }
+
+        let total_token_count: usize = completions.iter().map(Vec::len).sum();
+        if total_token_count == 0 {
+            return Err(PyRuntimeError::new_err("GRPO completions cannot be empty"));
+        }
+        let variables = self.inner.trainable_vars();
+        if variables.is_empty() {
+            return Err(PyRuntimeError::new_err("GRPO requires injected LoRA parameters"));
+        }
+        let mut accumulated_gradients: Vec<Option<candle_core::Tensor>> =
+            vec![None; variables.len()];
+        let mut loss_value = 0.0f32;
+        for ((prompt, completion), advantage) in
+            prompts.iter().zip(&completions).zip(&advantages)
+        {
+            if prompt.is_empty() || completion.is_empty() || !advantage.is_finite() {
+                return Err(PyRuntimeError::new_err(
+                    "GRPO examples require non-empty prompt/completion and finite advantage",
+                ));
+            }
+            let mut ids = prompt.clone();
+            ids.extend_from_slice(completion);
+            let input =
+                Tensor::from_u32(ids, &[1, prompt.len() + completion.len()], self.inner.device())
+                    .map_err(to_py_err)?;
+            let current_logits = self.inner.forward(&input).map_err(to_py_err)?;
+            let reference_logits = self.inner.forward_base(&input).map_err(to_py_err)?;
+            let (_, sequence_len, vocab) = current_logits
+                .inner
+                .dims3()
+                .map_err(|error| to_py_err(error.into()))?;
+            let (_, reference_len, reference_vocab) = reference_logits
+                .inner
+                .dims3()
+                .map_err(|error| to_py_err(error.into()))?;
+            if sequence_len != reference_len || vocab != reference_vocab {
+                return Err(PyRuntimeError::new_err(
+                    "GRPO reference and policy logits have incompatible shapes",
+                ));
+            }
+
+            let mut current_terms = Vec::with_capacity(completion.len());
+            let mut reference_terms = Vec::with_capacity(completion.len());
+            for (offset, token) in completion.iter().enumerate() {
+                let position = prompt.len() - 1 + offset;
+                let target = Tensor::from_u32(vec![*token], &[1], self.inner.device())
+                    .map_err(to_py_err)?;
+                let current = current_logits
+                    .inner
+                    .narrow(1, position, 1)
+                    .and_then(|tensor| tensor.reshape((1, vocab)))
+                    .map_err(|error| to_py_err(error.into()))?;
+                let reference = reference_logits
+                    .inner
+                    .narrow(1, position, 1)
+                    .and_then(|tensor| tensor.reshape((1, vocab)))
+                    .map_err(|error| to_py_err(error.into()))?;
+                let current_loss = Tensor::cross_entropy(
+                    &Tensor::from_candle(current),
+                    &target,
+                )
+                .map_err(to_py_err)?;
+                let reference_loss = Tensor::cross_entropy(
+                    &Tensor::from_candle(reference),
+                    &target,
+                )
+                .map_err(to_py_err)?;
+                current_terms.push(
+                    current_loss
+                        .inner
+                        .neg()
+                        .and_then(|tensor| tensor.reshape((1,)))
+                        .map_err(|error| to_py_err(error.into()))?,
+                );
+                reference_terms.push(
+                    reference_loss
+                        .inner
+                        .neg()
+                        .and_then(|tensor| tensor.reshape((1,)))
+                        .map_err(|error| to_py_err(error.into()))?,
+                );
+            }
+            let current_refs: Vec<&candle_core::Tensor> = current_terms.iter().collect();
+            let reference_refs: Vec<&candle_core::Tensor> = reference_terms.iter().collect();
+            let current_log_probs = candle_core::Tensor::cat(&current_refs, 0)
+                .map_err(|error| to_py_err(error.into()))?;
+            let reference_log_probs = candle_core::Tensor::cat(&reference_refs, 0)
+                .map_err(|error| to_py_err(error.into()))?;
+            let advantage_tensor = candle_core::Tensor::from_vec(
+                vec![*advantage; completion.len()],
+                current_log_probs.dims(),
+                current_log_probs.device(),
+            )
+            .map_err(|error| to_py_err(error.into()))?;
+            let loss = rt_core::rl::grpo_surrogate_loss(
+                &current_log_probs,
+                &reference_log_probs,
+                &advantage_tensor,
+                kl_beta,
+            )
+            .map_err(to_py_err)?;
+            let weight = completion.len() as f64 / total_token_count as f64;
+            let example_loss = loss
+                .to_dtype(candle_core::DType::F32)
+                .and_then(|value| value.to_scalar::<f32>())
+                .map_err(|error| to_py_err(error.into()))?;
+            if !example_loss.is_finite() {
+                return Err(PyRuntimeError::new_err("GRPO loss is non-finite"));
+            }
+            loss_value += example_loss * weight as f32;
+            let scaled = loss
+                .affine(self.scaler.scale * weight, 0.0)
+                .map_err(|error| to_py_err(error.into()))?;
+            let gradients = scaled.backward().map_err(|error| to_py_err(error.into()))?;
+            for (index, variable) in variables.iter().enumerate() {
+                if let Some(gradient) = gradients.get(variable) {
+                    accumulated_gradients[index] =
+                        Some(match accumulated_gradients[index].take() {
+                            Some(previous) => previous
+                                .add(gradient)
+                                .map_err(|error| to_py_err(error.into()))?,
+                            None => gradient.clone(),
+                        });
+                }
+            }
+        }
+        if !loss_value.is_finite() {
+            return Err(PyRuntimeError::new_err("GRPO loss is non-finite"));
+        }
+        let optimizer = self
+            .opt
+            .as_mut()
+            .ok_or_else(|| PyRuntimeError::new_err("initialize AdamW before GRPO updates"))?;
+        optimizer.set_lr(lr);
+        let found_inf = optimizer
+            .step_accum(&accumulated_gradients, self.scaler.inv_scale(), 1.0)
+            .map_err(to_py_err)?;
+        self.scaler.update(found_inf);
+        if found_inf {
+            return Err(PyRuntimeError::new_err(
+                "GRPO optimizer step skipped due to non-finite gradients",
+            ));
+        }
+        Ok(loss_value)
+    }
+
+    fn save_optimizer_state(&self, path: &str) -> PyResult<()> {
+        self.opt
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("AdamW is not initialized"))?
+            .save_state(Path::new(path))
+            .map_err(to_py_err)
+    }
+
+    fn load_optimizer_state(&mut self, path: &str) -> PyResult<()> {
+        self.opt
+            .as_mut()
+            .ok_or_else(|| PyRuntimeError::new_err("AdamW is not initialized"))?
+            .load_state(Path::new(path))
+            .map_err(to_py_err)
+    }
+
+    fn save_scaler_state(&self, path: &str) -> PyResult<()> {
+        let bytes = serde_json::to_vec(&self.scaler)
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+        std::fs::write(path, bytes)
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))
+    }
+
+    fn load_scaler_state(&mut self, path: &str) -> PyResult<()> {
+        let bytes = std::fs::read(path)
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+        self.scaler = serde_json::from_slice(&bytes)
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+        Ok(())
+    }
+
+    fn scaler_state_json(&self) -> PyResult<String> {
+        serde_json::to_string(&self.scaler)
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))
+    }
+
+    fn load_scaler_state_json(&mut self, state: &str) -> PyResult<()> {
+        self.scaler = serde_json::from_str(state)
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+        Ok(())
+    }
 }
 
 #[pyclass(name = "CosineScheduler")]
@@ -428,6 +754,179 @@ fn auto_plan_json(seq_len: usize, target_tokens_per_step: usize) -> PyResult<Str
     serde_json::to_string(&plan).map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
+struct TrainerState<'a> {
+    step: usize,
+    total_steps: usize,
+    warmup_steps: usize,
+    grad_accum: usize,
+    scheduler: &'a AdaptiveScheduler,
+    scaler: &'a GradScaler,
+    val_loss_best: f64,
+    bad_evals: usize,
+    total_tokens: usize,
+    preserve_best_adapter: bool,
+}
+
+fn trainer_state_json(state: TrainerState<'_>) -> PyResult<serde_json::Value> {
+    Ok(serde_json::json!({
+        "schema_version": 1,
+        "step": state.step,
+        "total_steps": state.total_steps,
+        "warmup_steps": state.warmup_steps,
+        "grad_accum": state.grad_accum,
+        "scheduler": serde_json::to_value(state.scheduler)
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?,
+        "scaler": serde_json::to_value(state.scaler)
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?,
+        "val_loss_best": state.val_loss_best,
+        "bad_evals": state.bad_evals,
+        "total_tokens": state.total_tokens,
+        "preserve_best_adapter": state.preserve_best_adapter,
+    }))
+}
+
+fn save_training_checkpoint(
+    model: &dyn CausalLM,
+    optimizer: &AdamW,
+    out_dir: &Path,
+    step: usize,
+    state: &serde_json::Value,
+) -> PyResult<std::path::PathBuf> {
+    use std::io::Write;
+
+    let checkpoint = out_dir.join(format!("checkpoint-{step}"));
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?
+        .as_nanos();
+    let staging = out_dir.join(format!(".checkpoint-{step}.tmp-{}-{nonce}", std::process::id()));
+    let backup = out_dir.join(format!(".checkpoint-{step}.backup-{}", std::process::id()));
+    std::fs::create_dir(&staging).map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+
+    let save_result = (|| -> PyResult<()> {
+        model
+            .save_lora_safetensors(&staging.join("adapter.safetensors"))
+            .map_err(to_py_err)?;
+        optimizer
+            .save_state(&staging.join("optimizer.safetensors"))
+            .map_err(to_py_err)?;
+        let state_path = staging.join("trainer_state.json");
+        let mut state_file = std::fs::File::create(state_path)
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+        serde_json::to_writer_pretty(&mut state_file, state)
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+        state_file
+            .write_all(b"\n")
+            .and_then(|()| state_file.sync_all())
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+        Ok(())
+    })();
+    if let Err(error) = save_result {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+
+    let had_checkpoint = checkpoint.exists();
+    if backup.exists() {
+        std::fs::remove_dir_all(&backup)
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    }
+    if had_checkpoint {
+        std::fs::rename(&checkpoint, &backup)
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    }
+    if let Err(error) = std::fs::rename(&staging, &checkpoint) {
+        if had_checkpoint {
+            let _ = std::fs::rename(&backup, &checkpoint);
+        }
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(PyRuntimeError::new_err(error.to_string()));
+    }
+    if had_checkpoint {
+        std::fs::remove_dir_all(&backup)
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    }
+    Ok(checkpoint)
+}
+
+fn save_best_adapter(model: &dyn CausalLM, out_dir: &Path) -> PyResult<()> {
+    let best_dir = out_dir.join("best");
+    std::fs::create_dir_all(&best_dir)
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?
+        .as_nanos();
+    let staging = best_dir.join(format!(".adapter-{}-{nonce}.tmp", std::process::id()));
+    let best = best_dir.join("adapter.safetensors");
+    model
+        .save_lora_safetensors(&staging)
+        .map_err(to_py_err)?;
+    if let Err(error) = std::fs::rename(&staging, &best) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(PyRuntimeError::new_err(error.to_string()));
+    }
+    Ok(())
+}
+
+fn evaluate_validation_loss(
+    model: &dyn CausalLM,
+    train_shard: &rt_core::PackedShard,
+    separate_val_shard: Option<&rt_core::PackedShard>,
+    train_count: usize,
+    val_count: usize,
+    seq_len: usize,
+    device: Device,
+) -> PyResult<f64> {
+    let mut loss_sum = 0.0f64;
+    for index in 0..val_count {
+        let (input_ids, targets) = match separate_val_shard {
+            Some(val_shard) => val_shard.get_sequence(index),
+            None => train_shard.get_sequence(train_count + index),
+        };
+        let input = Tensor::from_u32(input_ids, &[1, seq_len], device).map_err(to_py_err)?;
+        let targets = Tensor::from_u32(targets, &[seq_len], device).map_err(to_py_err)?;
+        let logits = model.forward(&input).map_err(to_py_err)?;
+        let loss = Tensor::chunked_cross_entropy(&logits, &targets, 256).map_err(to_py_err)?;
+        loss_sum += loss.item_f32().map_err(to_py_err)? as f64;
+    }
+    Ok(loss_sum / val_count as f64)
+}
+
+fn validate_checkpoint(
+    path: &Path,
+    step: usize,
+    optimizer: &AdamW,
+) -> std::result::Result<(), String> {
+    let adapter_path = path.join("adapter.safetensors");
+    let adapter = candle_core::safetensors::load(&adapter_path, &candle_core::Device::Cpu)
+        .map_err(|error| format!("invalid adapter: {error}"))?;
+    if !adapter.keys().any(|name| name.ends_with(".lora_a"))
+        || !adapter.keys().any(|name| name.ends_with(".lora_b"))
+    {
+        return Err("adapter does not contain LoRA weights".to_string());
+    }
+    let state_path = path.join("trainer_state.json");
+    if state_path.exists() {
+        let optimizer_path = path.join("optimizer.safetensors");
+        optimizer
+            .validate_state(&optimizer_path)
+            .map_err(|error| format!("invalid optimizer state: {error}"))?;
+        let state: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(&state_path).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| format!("invalid trainer state: {error}"))?;
+        if state["schema_version"].as_u64() != Some(1)
+            || state["step"].as_u64() != Some(step as u64)
+            || state["scheduler"].is_null()
+            || state["scaler"].is_null()
+        {
+            return Err("trainer state schema or step does not match checkpoint".to_string());
+        }
+    }
+    Ok(())
+}
+
 /// Pure-Rust automated training loop:
 /// - Auto-detects 0..N GPUs and computes `AutoPlan`
 /// - Reads zero-padding packed `u32_le` `.bin` shard directly in Rust
@@ -450,7 +949,8 @@ fn auto_plan_json(seq_len: usize, target_tokens_per_step: usize) -> PyResult<Str
     lora_targets=None,
     save_every=50,
     log_every=1,
-    target_tokens_per_step=4096
+    target_tokens_per_step=4096,
+    val_data_path=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn train_rust(
@@ -469,6 +969,7 @@ fn train_rust(
     save_every: usize,
     log_every: usize,
     target_tokens_per_step: usize,
+    val_data_path: Option<String>,
 ) -> PyResult<String> {
     use std::io::Write;
     use std::time::Instant;
@@ -487,6 +988,28 @@ fn train_rust(
         Some(s) if s > 0 => s,
         _ => shard.num_sequences,
     };
+    let separate_val_shard = if let Some(path) = val_data_path {
+        let mut val_shard =
+            rt_core::PackedShard::from_bin(Path::new(&path), seq_len).map_err(to_py_err)?;
+        let (unique, removed) = val_shard.dedup_sequences();
+        if removed > 0 {
+            println!("[Dedup] validation kept={unique} unique sequences, removed={removed} duplicates");
+        }
+        Some(val_shard)
+    } else {
+        None
+    };
+    let val_count = if let Some(val_shard) = separate_val_shard.as_ref() {
+        val_shard.num_sequences
+    } else {
+        validation_split_count(shard.num_sequences)
+    };
+    let train_count = if separate_val_shard.is_some() {
+        shard.num_sequences
+    } else {
+        shard.num_sequences.saturating_sub(val_count)
+    };
+    let early_stopping_enabled = val_count >= 10;
 
     let mut model = ModelRegistry::load(Path::new(model_dir), dtype, device).map_err(to_py_err)?;
     let targets = lora_targets.unwrap_or_else(|| {
@@ -504,8 +1027,13 @@ fn train_rust(
     let vars = model.trainable_vars();
     let mut opt = AdamW::new(vars, lr, 0.9, 0.999, 1e-8, weight_decay).map_err(to_py_err)?;
     let mut scaler = GradScaler::default();
-    let warmup_steps = ((total_steps as f64 * warmup_ratio).round() as usize).max(1);
+    let mut warmup_steps = ((total_steps as f64 * warmup_ratio).round() as usize).max(1);
     let mut sched = AdaptiveScheduler::new(lr, min_lr, warmup_steps);
+    let mut eff_accum = plan.grad_accum.max(1);
+    let mut val_loss_best = f64::INFINITY;
+    let mut bad_evals: usize = 0;
+    let mut total_tokens: usize = 0;
+    let mut preserve_best_adapter = false;
 
     let out = Path::new(out_dir);
     std::fs::create_dir_all(out).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
@@ -513,38 +1041,139 @@ fn train_rust(
     // Auto-resume from the latest valid `checkpoint-<step>/adapter.safetensors` in `out_dir`.
     let mut start_step: usize = 0;
     let mut last_ckpt: Option<std::path::PathBuf> = None;
-    if let Ok(entries) = std::fs::read_dir(out) {
-        let mut best: Option<(usize, std::path::PathBuf)> = None;
-        for entry in entries.flatten() {
+    let mut candidates = Vec::new();
+    for entry in std::fs::read_dir(out).map_err(|error| PyRuntimeError::new_err(error.to_string()))? {
+        let entry = entry.map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
             let path = entry.path();
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
             if let Some(rest) = name.strip_prefix("checkpoint-") {
                 if let Ok(step_num) = rest.parse::<usize>() {
-                    if path.join("adapter.safetensors").exists()
-                        && best.as_ref().map(|(s, _)| step_num > *s).unwrap_or(true)
-                    {
-                        best = Some((step_num, path));
-                    }
+                    candidates.push((step_num, path));
                 }
             }
+    }
+    candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.0));
+    let mut latest_valid = None;
+    for (step_num, path) in candidates {
+        match validate_checkpoint(&path, step_num, &opt) {
+            Ok(()) => {
+                latest_valid = Some((step_num, path));
+                break;
+            }
+            Err(reason) => warn!(
+                "ignoring unhealthy checkpoint {}: {reason}",
+                path.display()
+            ),
         }
-        if let Some((step_num, ckpt_path)) = best {
+    }
+    if let Some((step_num, ckpt_path)) = latest_valid {
             let adapter_file = ckpt_path.join("adapter.safetensors");
             let loaded = model
                 .load_lora_safetensors(&adapter_file)
                 .map_err(to_py_err)?;
-            if loaded > 0 && step_num < total_steps {
-                start_step = step_num;
+            if loaded > 0 {
+                start_step = step_num.min(total_steps);
                 last_ckpt = Some(ckpt_path.clone());
-                println!(
-                    "[Auto-Resume] Loaded {loaded} LoRA layers from {} -> resuming at step {}/{total_steps}",
-                    adapter_file.display(),
-                    start_step + 1
-                );
+                if step_num < total_steps {
+                    let state_path = ckpt_path.join("trainer_state.json");
+                    let optimizer_path = ckpt_path.join("optimizer.safetensors");
+                    if state_path.is_file() && optimizer_path.is_file() {
+                    let state: serde_json::Value = serde_json::from_slice(
+                        &std::fs::read(&state_path)
+                            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?,
+                    )
+                    .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+                    if state["schema_version"].as_u64() != Some(1)
+                        || state["step"].as_u64() != Some(step_num as u64)
+                    {
+                        return Err(PyRuntimeError::new_err(format!(
+                            "invalid trainer state in checkpoint {}",
+                            ckpt_path.display()
+                        )));
+                    }
+                    opt.load_state(&optimizer_path).map_err(to_py_err)?;
+                    sched = serde_json::from_value(state["scheduler"].clone())
+                        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+                    scaler = serde_json::from_value(state["scaler"].clone())
+                        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+                    warmup_steps = state["warmup_steps"]
+                        .as_u64()
+                        .unwrap_or(warmup_steps as u64) as usize;
+                    eff_accum = state["grad_accum"]
+                        .as_u64()
+                        .unwrap_or(eff_accum as u64) as usize;
+                    val_loss_best = state["val_loss_best"].as_f64().unwrap_or(f64::INFINITY);
+                    bad_evals = state["bad_evals"].as_u64().unwrap_or(0) as usize;
+                    total_tokens = state["total_tokens"].as_u64().unwrap_or(0) as usize;
+                    preserve_best_adapter =
+                        state["preserve_best_adapter"].as_bool().unwrap_or(false);
+                    if state["total_steps"].as_u64() != Some(total_steps as u64) {
+                        warn!(
+                            "requested steps ({total_steps}) differ from checkpoint total_steps ({})",
+                            state["total_steps"].as_u64().unwrap_or(0)
+                        );
+                    }
+                    println!(
+                        "[Auto-Resume] restored complete training state from {} -> resuming at step {}/{total_steps}",
+                        ckpt_path.display(),
+                        start_step + 1
+                    );
+                    } else {
+                        preserve_best_adapter = out.join("best/adapter.safetensors").is_file();
+                        if preserve_best_adapter && val_count > 0 {
+                            let best_adapter = out.join("best/adapter.safetensors");
+                            let recovery_adapter =
+                                out.join(format!(".resume-adapter-{}.safetensors", std::process::id()));
+                            model
+                                .save_lora_safetensors(&recovery_adapter)
+                                .map_err(to_py_err)?;
+                            let best_loss = model
+                                .load_lora_safetensors(&best_adapter)
+                                .map_err(to_py_err)
+                                .and_then(|_| {
+                                    evaluate_validation_loss(
+                                        model.as_ref(),
+                                        &shard,
+                                        separate_val_shard.as_ref(),
+                                        train_count,
+                                        val_count,
+                                        seq_len,
+                                        device,
+                                    )
+                                });
+                            let restore = model.load_lora_safetensors(&recovery_adapter);
+                            let _ = std::fs::remove_file(&recovery_adapter);
+                            restore.map_err(to_py_err)?;
+                            match best_loss {
+                                Ok(loss) if loss.is_finite() => {
+                                    val_loss_best = loss;
+                                    preserve_best_adapter = false;
+                                }
+                                Ok(_) => {
+                                    warn!("legacy best adapter has a non-finite validation loss; preserving it");
+                                }
+                                Err(error) => return Err(error),
+                            }
+                        }
+                        warn!(
+                            "checkpoint {} predates full-state checkpoints; optimizer, scheduler, scaler, and validation history restart",
+                            ckpt_path.display()
+                        );
+                        println!(
+                            "[Auto-Resume] loaded {loaded} LoRA layers from {} -> resuming at step {}/{total_steps}",
+                            adapter_file.display(),
+                            start_step + 1
+                        );
+                    }
+                } else {
+                    println!(
+                        "[Auto-Resume] checkpoint {} already reached configured steps ({total_steps})",
+                        ckpt_path.display()
+                    );
+                }
             }
-        }
     }
 
     let tele_path = out.join("telemetry.jsonl");
@@ -555,17 +1184,16 @@ fn train_rust(
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
 
     let t0 = Instant::now();
-    let mut total_tokens: usize = 0;
-
-    let mut val_loss_best = f64::INFINITY;
-    let mut bad_evals: usize = 0;
-    let val_count = if shard.num_sequences >= 40 {
-        (shard.num_sequences / 20).min(20)
-    } else {
-        0
-    };
-    let train_count = shard.num_sequences.saturating_sub(val_count);
-    let eff_accum = plan.grad_accum.max(1);
+    if val_count == 0 {
+        warn!(
+            "only {} unique training sequences and no separate validation shard; validation and early stopping are disabled",
+            shard.num_sequences
+        );
+    } else if !early_stopping_enabled {
+        warn!(
+            "validation has only {val_count} sequences; early stopping is disabled"
+        );
+    }
     let trainable_refs = model.trainable_vars();
 
     println!(
@@ -590,7 +1218,7 @@ fn train_rust(
             let loss = Tensor::chunked_cross_entropy(&logits, &y, 256).map_err(to_py_err)?;
             let micro_loss = loss.item_f32().map_err(to_py_err)?;
             if !micro_loss.is_finite() {
-                eprintln!(
+                error!(
                     "[STOP] Non-finite loss ({micro_loss}) detected at step {}/{} (micro {})! Stopping immediately to protect weights.",
                     step + 1,
                     total_steps,
@@ -639,11 +1267,35 @@ fn train_rust(
             .map_err(to_py_err)?;
         scaler.update(grad_inf);
         if grad_inf {
-            eprintln!(
+            warn!(
                 "[SKIP] Non-finite gradient detected at step {}/{} — skipped optimizer update & lowered GradScaler.",
                 step + 1,
                 total_steps
             );
+            if save_every > 0 && ((step + 1) % save_every == 0 || (step + 1) == total_steps) {
+                let state = trainer_state_json(TrainerState {
+                    step: step + 1,
+                    total_steps,
+                    warmup_steps,
+                    grad_accum: eff_accum,
+                    scheduler: &sched,
+                    scaler: &scaler,
+                    val_loss_best,
+                    bad_evals,
+                    total_tokens,
+                    preserve_best_adapter,
+                })?;
+                let ckpt_dir =
+                    save_training_checkpoint(model.as_ref(), &opt, out, step + 1, &state)?;
+                if let Some(previous) = last_ckpt.take() {
+                    if previous != ckpt_dir && previous.exists() {
+                        std::fs::remove_dir_all(&previous)
+                            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+                    }
+                }
+                last_ckpt = Some(ckpt_dir.clone());
+                println!("[SAVED] {}", ckpt_dir.display());
+            }
             continue;
         }
 
@@ -665,33 +1317,35 @@ fn train_rust(
             && save_every > 0
             && ((step + 1) % save_every == 0 || (step + 1) == total_steps)
         {
-            let mut vsum = 0.0f64;
-            for vi in 0..val_count {
-                let (vx_ids, vy_ids) = shard.get_sequence(train_count + vi);
-                let vx = Tensor::from_u32(vx_ids, &[1, seq_len], device).map_err(to_py_err)?;
-                let vy = Tensor::from_u32(vy_ids, &[seq_len], device).map_err(to_py_err)?;
-                let vlogits = model.forward(&vx).map_err(to_py_err)?;
-                let vloss = Tensor::chunked_cross_entropy(&vlogits, &vy, 256).map_err(to_py_err)?;
-                vsum += vloss.item_f32().map_err(to_py_err)? as f64;
-            }
-            let vavg = vsum / (val_count as f64);
+            let vavg = evaluate_validation_loss(
+                model.as_ref(),
+                &shard,
+                separate_val_shard.as_ref(),
+                train_count,
+                val_count,
+                seq_len,
+                device,
+            )?;
             val_loss_opt = Some(vavg);
             let vppl = vavg.min(20.0).exp();
             if vavg < val_loss_best {
                 val_loss_best = vavg;
                 bad_evals = 0;
-                let best_dir = out.join("best");
-                std::fs::create_dir_all(&best_dir)
-                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-                model
-                    .save_lora_safetensors(&best_dir.join("adapter.safetensors"))
-                    .map_err(to_py_err)?;
-                println!(
-                    "[VAL] step={} val_loss={:.4} (val_ppl={:.2}) — NEW BEST saved!",
-                    step + 1,
-                    vavg,
-                    vppl
-                );
+                if !preserve_best_adapter {
+                    save_best_adapter(model.as_ref(), out)?;
+                    println!(
+                        "[VAL] step={} val_loss={:.4} (val_ppl={:.2}) — NEW BEST saved!",
+                        step + 1,
+                        vavg,
+                        vppl
+                    );
+                } else {
+                    println!(
+                        "[VAL] step={} val_loss={:.4}; preserving unscored legacy best adapter",
+                        step + 1,
+                        vavg
+                    );
+                }
             } else {
                 bad_evals += 1;
                 println!(
@@ -733,26 +1387,35 @@ fn train_rust(
             );
         }
 
-        if bad_evals >= 5 {
-            println!("[EarlyStop] Stopping at step {} — best val_loss={:.4} saved in {}/best/adapter.safetensors", step + 1, val_loss_best, out.display());
-            break;
-        }
-
         if save_every > 0 && ((step + 1) % save_every == 0 || (step + 1) == total_steps) {
-            let ckpt_dir = out.join(format!("checkpoint-{}", step + 1));
-            std::fs::create_dir_all(&ckpt_dir)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-            model
-                .save_lora_safetensors(&ckpt_dir.join("adapter.safetensors"))
-                .map_err(to_py_err)?;
+            let state = trainer_state_json(TrainerState {
+                step: step + 1,
+                total_steps,
+                warmup_steps,
+                grad_accum: eff_accum,
+                scheduler: &sched,
+                scaler: &scaler,
+                val_loss_best,
+                bad_evals,
+                total_tokens,
+                preserve_best_adapter,
+            })?;
+            let ckpt_dir =
+                save_training_checkpoint(model.as_ref(), &opt, out, step + 1, &state)?;
             if let Some(prev) = last_ckpt.take() {
                 if prev != ckpt_dir && prev.exists() {
-                    let _ = std::fs::remove_dir_all(&prev);
+                    std::fs::remove_dir_all(&prev)
+                        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
                     println!("[DELETED] {}", prev.display());
                 }
             }
-            println!("[SAVED] {} (LoRA adapter only)", ckpt_dir.display());
+            println!("[SAVED] {}", ckpt_dir.display());
             last_ckpt = Some(ckpt_dir);
+        }
+
+        if early_stopping_enabled && bad_evals >= 5 {
+            println!("[EarlyStop] Stopping at step {} — best val_loss={:.4} saved in {}/best/adapter.safetensors", step + 1, val_loss_best, out.display());
+            break;
         }
     }
 
@@ -771,6 +1434,209 @@ fn score_response_json(response: &str, expected: Option<&str>) -> PyResult<Strin
 #[pyo3(signature = (rewards, eps=1e-6))]
 fn grpo_advantages(rewards: Vec<f32>, eps: f32) -> Vec<f32> {
     rt_core::rl::compute_advantages(&rewards, eps)
+}
+
+fn validation_split_count(sequence_count: usize) -> usize {
+    if sequence_count >= 40 {
+        (sequence_count / 20).min(20)
+    } else if sequence_count >= 10 {
+        (sequence_count / 10).max(2).min(sequence_count - 1)
+    } else {
+        0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{sample_token, validation_split_count, PyModel};
+    use models::{CausalLM, ModelConfig, ModelRegistry};
+    use rt_core::optim::{AdamW, AdaptiveScheduler, GradScaler};
+    use rt_core::{DType, Device};
+    use std::collections::HashMap;
+
+    #[test]
+    fn validation_split_handles_thresholds() {
+        assert_eq!(validation_split_count(9), 0);
+        assert_eq!(validation_split_count(10), 2);
+        assert_eq!(validation_split_count(39), 3);
+        assert_eq!(validation_split_count(40), 2);
+    }
+
+    fn tiny_model() -> (Box<dyn CausalLM>, std::path::PathBuf) {
+        let cfg = ModelConfig {
+            model_type: "custom_lm".to_string(),
+            vocab_size: 8,
+            hidden_size: 4,
+            num_hidden_layers: 1,
+            num_attention_heads: 1,
+            num_key_value_heads: Some(1),
+            intermediate_size: 8,
+            max_position_embeddings: 8,
+            rms_norm_eps: 1e-6,
+            rope_theta: 10_000.0,
+            tie_word_embeddings: true,
+            attention_bias: false,
+        };
+        let device = candle_core::Device::Cpu;
+        let mut tensors = HashMap::new();
+        for (name, shape) in [
+            ("model.embed_tokens.weight", vec![8, 4]),
+            ("model.layers.0.input_layernorm.weight", vec![4]),
+            ("model.layers.0.self_attn.q_proj.weight", vec![4, 4]),
+            ("model.layers.0.self_attn.k_proj.weight", vec![4, 4]),
+            ("model.layers.0.self_attn.v_proj.weight", vec![4, 4]),
+            ("model.layers.0.self_attn.o_proj.weight", vec![4, 4]),
+            ("model.layers.0.post_attention_layernorm.weight", vec![4]),
+            ("model.layers.0.mlp.gate_proj.weight", vec![8, 4]),
+            ("model.layers.0.mlp.up_proj.weight", vec![8, 4]),
+            ("model.layers.0.mlp.down_proj.weight", vec![4, 8]),
+            ("model.norm.weight", vec![4]),
+        ] {
+            tensors.insert(
+                name.to_string(),
+                candle_core::Tensor::ones(shape, candle_core::DType::F32, &device).unwrap(),
+            );
+        }
+        let model_dir = std::env::temp_dir().join(format!(
+            "py-backend-model-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::write(
+            model_dir.join("config.json"),
+            serde_json::to_vec(&cfg).unwrap(),
+        )
+        .unwrap();
+        rt_core::io::save_safetensors(&tensors, &model_dir.join("model.safetensors")).unwrap();
+        (
+            ModelRegistry::load(&model_dir, DType::F32, Device::Cpu).unwrap(),
+            model_dir,
+        )
+    }
+
+    #[test]
+    fn generation_continues_past_the_context_window() {
+        let (model, model_dir) = tiny_model();
+        let max_ctx = model.config().max_position_embeddings;
+        let prompt = vec![1u32; max_ctx + 2];
+        let out = super::generate(model.as_ref(), prompt.clone(), 5, None, None).unwrap();
+        assert_eq!(out.len(), prompt.len() + 5);
+        std::fs::remove_dir_all(model_dir).unwrap();
+    }
+
+    #[test]
+    fn sampled_generation_respects_nucleus_threshold() {
+        let logits = candle_core::Tensor::from_vec(
+            vec![0.0f32, 2.0, 9.0, 1.0],
+            4,
+            &candle_core::Device::Cpu,
+        )
+        .unwrap();
+        let mut rng = 123;
+        assert_eq!(sample_token(&logits, 0.8, 0.1, &mut rng).unwrap(), 2);
+    }
+
+    #[test]
+    fn grpo_update_trains_only_the_lora_parameters() {
+        let (mut inner, model_dir) = tiny_model();
+        inner
+            .inject_lora(&["q_proj".to_string()], 2, 2.0)
+            .unwrap();
+        let optimizer = AdamW::new(inner.trainable_vars(), 1e-3, 0.9, 0.999, 1e-8, 0.0)
+            .unwrap();
+        let mut model = PyModel {
+            inner,
+            opt: Some(optimizer),
+            scaler: GradScaler::default(),
+        };
+        let loss = model
+            .grpo_step(
+                vec![vec![1, 2], vec![1, 2]],
+                vec![vec![3], vec![4]],
+                vec![1.0, -1.0],
+                1e-3,
+                0.02,
+            )
+            .unwrap();
+        assert!(loss.is_finite());
+        assert_eq!(model.opt.as_ref().unwrap().step_num, 1);
+        drop(model);
+        std::fs::remove_dir_all(model_dir).unwrap();
+    }
+
+    #[test]
+    fn checkpoints_atomically_include_adapter_optimizer_and_trainer_state() {
+        let (mut inner, model_dir) = tiny_model();
+        inner
+            .inject_lora(&["q_proj".to_string()], 2, 2.0)
+            .unwrap();
+        let optimizer = AdamW::new(inner.trainable_vars(), 1e-3, 0.9, 0.999, 1e-8, 0.0)
+            .unwrap();
+        let output_dir = std::env::temp_dir().join(format!(
+            "py-backend-checkpoint-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        std::fs::create_dir_all(&output_dir).unwrap();
+        let mut scheduler = AdaptiveScheduler::new(1e-3, 1e-5, 1);
+        scheduler.observe(0, 1.0);
+        let scaler = GradScaler::default();
+        let state = super::trainer_state_json(super::TrainerState {
+            step: 1,
+            total_steps: 2,
+            warmup_steps: 1,
+            grad_accum: 1,
+            scheduler: &scheduler,
+            scaler: &scaler,
+            val_loss_best: f64::INFINITY,
+            bad_evals: 0,
+            total_tokens: 0,
+            preserve_best_adapter: false,
+        })
+        .unwrap();
+        let checkpoint =
+            super::save_training_checkpoint(inner.as_ref(), &optimizer, &output_dir, 1, &state)
+                .unwrap();
+        assert!(checkpoint.join("adapter.safetensors").is_file());
+        assert!(checkpoint.join("optimizer.safetensors").is_file());
+        let saved_state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(checkpoint.join("trainer_state.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved_state["step"], 1);
+        assert_eq!(saved_state["schema_version"], 1);
+
+        let replacement = super::trainer_state_json(super::TrainerState {
+            step: 1,
+            total_steps: 2,
+            warmup_steps: 1,
+            grad_accum: 1,
+            scheduler: &scheduler,
+            scaler: &scaler,
+            val_loss_best: f64::INFINITY,
+            bad_evals: 1,
+            total_tokens: 0,
+            preserve_best_adapter: false,
+        })
+        .unwrap();
+        super::save_training_checkpoint(
+            inner.as_ref(),
+            &optimizer,
+            &output_dir,
+            1,
+            &replacement,
+        )
+        .unwrap();
+        let replaced_state: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(checkpoint.join("trainer_state.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(replaced_state["bad_evals"], 1);
+        assert_eq!(std::fs::read_dir(&output_dir).unwrap().count(), 1);
+        drop(inner);
+        std::fs::remove_dir_all(output_dir).unwrap();
+        std::fs::remove_dir_all(model_dir).unwrap();
+    }
 }
 
 #[pymodule]

@@ -1,4 +1,5 @@
 use filter::{image_row, key_of_row, parse_chunk, fmt_row, Cfg, Modality, Sink};
+use xdp_logging::eprintln;
 use std::collections::HashSet;
 use std::io::{self, BufRead, BufWriter, Write};
 use std::time::Instant;

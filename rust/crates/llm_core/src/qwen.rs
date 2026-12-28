@@ -531,7 +531,7 @@ mod inner {
         }
         fs::write(qdir.join("REASON.txt"), format!("{reason}\n"))
             .map_err(|e| format!("write quarantine reason: {e}"))?;
-        eprintln!("[QUARANTINE] {} -> {} ({reason})", out_dir.display(), qdir.display());
+        xdp_logging::warn!("[QUARANTINE] {} -> {} ({reason})", out_dir.display(), qdir.display());
         Ok(())
     }
 
@@ -780,7 +780,7 @@ mod inner {
                         return Err("cuda init failed: no CUDA devices found".to_string());
                     }
                     let n = all_devs.len();
-                    eprintln!("[CUDA] detected {n} GPU(s); Data Parallel {}", if n > 1 { "ENABLED" } else { "single-GPU" });
+                    xdp_logging::println!("[CUDA] detected {n} GPU(s); Data Parallel {}", if n > 1 { "ENABLED" } else { "single-GPU" });
                     let primary = all_devs.remove(0);
                     extra_devices = all_devs;
                     primary
@@ -808,7 +808,7 @@ mod inner {
         };
         let device_name: &str = Box::leak(device_name.into_boxed_str());
         let qcfg = QwenConfig::from_model_dir(&cfg.model_dir);
-        eprintln!(
+        xdp_logging::println!(
             "[MODEL] loaded config: layers={} hidden={} heads={} kv_heads={} inter={} vocab={}",
             qcfg.num_layers, qcfg.hidden_size, qcfg.num_heads, qcfg.num_kv_heads, qcfg.intermediate_size, qcfg.vocab_size
         );
@@ -825,7 +825,7 @@ mod inner {
             4096,
         )?;
         replay_bank.absorb_once(&cfg.modality, &tokens, cfg.seed)?;
-        eprintln!("[REPLAY] modalities available: {:?} | current: {} | ratio {}", replay_bank.modalities(), cfg.modality, cfg.replay_ratio);
+        xdp_logging::println!("[REPLAY] modalities available: {:?} | current: {} | ratio {}", replay_bank.modalities(), cfg.modality, cfg.replay_ratio);
         let val_tokens = match &cfg.val_shard {
             Some(p) => Some(
                 read_u32_shard_checked(p, qcfg.vocab_size, cfg.seq_len + 2)
@@ -847,7 +847,7 @@ mod inner {
             );
         }
         if cfg.resume && resume_point.is_none() {
-            eprintln!("[RESUME] no previous run found in {}; starting fresh", cfg.out_dir.display());
+            xdp_logging::println!("[RESUME] no previous run found in {}; starting fresh", cfg.out_dir.display());
         }
         let mut resume_state = match &resume_point {
             Some((s, _)) => s.clone(),
@@ -879,7 +879,7 @@ mod inner {
                 )
                 .map_err(|e| format!("attach brain stacks: {e}"))?;
             if n > 0 {
-                eprintln!("[BRAIN] {n} BrainFilterStack block(s) attached, every {} layers", cfg.brain_every);
+                xdp_logging::println!("[BRAIN] {n} BrainFilterStack block(s) attached, every {} layers", cfg.brain_every);
             }
         }
         #[cfg(not(feature = "brain_stack"))]
@@ -962,7 +962,7 @@ mod inner {
                 replicas.push(GpuReplica { dev: rdev, model: rmodel, vars: rvars });
             }
             let _ = fs::remove_file(&sync_path);
-            eprintln!("[CUDA] Data Parallel ready across {} GPUs (effective batch = {})", num_gpus, cfg.batch_size * num_gpus);
+            xdp_logging::println!("[CUDA] Data Parallel ready across {} GPUs (effective batch = {})", num_gpus, cfg.batch_size * num_gpus);
         }
         let mut opt = AdamW::new(
             vars.clone(),
@@ -1045,7 +1045,7 @@ mod inner {
                     );
                     let _ = std::process::Command::new("python3").args(["-c", &py]).status();
                 } else {
-                    eprintln!("[WARN] --hf-repo set but HF_TOKEN env var is missing; skipping upload for {tag}.");
+                    xdp_logging::warn!("--hf-repo set but HF_TOKEN env var is missing; skipping upload for {tag}.");
                 }
             }
             Ok(())
@@ -1065,11 +1065,11 @@ mod inner {
             let steps_this_run = (end_step - start_step) as u64;
             let eff = steps_this_run * cfg.batch_size as u64 * cfg.seq_len as u64;
             match cfg.token_cap {
-                Some(cap) => eprintln!(
+                Some(cap) => xdp_logging::println!(
                     "[BUDGET] steps x batch x seq_len = {eff} tokens this run ({steps_this_run} steps) | theoretical cap {cap} tokens | {:.3}% of cap",
                     100.0 * eff as f64 / cap.max(1) as f64
                 ),
-                None => eprintln!("[BUDGET] steps x batch x seq_len = {eff} tokens this run ({steps_this_run} steps) | no cap set"),
+                None => xdp_logging::println!("[BUDGET] steps x batch x seq_len = {eff} tokens this run ({steps_this_run} steps) | no cap set"),
             }
         }
         for step in start_step..end_step {
@@ -1223,7 +1223,7 @@ mod inner {
             if let Some(reason) = skip_reason {
                 total_skips += 1;
                 consecutive_skips += 1;
-                eprintln!(
+                xdp_logging::warn!(
                     "[GUARD] step {}: update skipped ({reason}); loss_scale={:.1}",
                     step + 1,
                     scaler.scale
@@ -1261,7 +1261,7 @@ mod inner {
                         // Keep the best weights apart from the rolling checkpoints, so early stopping
                         // or a late bad save cannot replace the best model.
                         if let Err(e) = lora_map.save(&cfg.out_dir.join(format!("best_{lora_file}"))) {
-                            eprintln!("[BEST] could not save best adapter: {e}");
+                            xdp_logging::error!("could not save best adapter: {e}");
                         } else {
                             let _ = fs::write(
                                 cfg.out_dir.join("best.txt"),
@@ -1270,7 +1270,7 @@ mod inner {
                         }
                     } else if cfg.patience > 0 {
                         bad_evals += 1;
-                        eprintln!("[EARLY] val loss {v:.4} did not beat best {best_val:.4} ({bad_evals}/{})", cfg.patience);
+                        xdp_logging::println!("[EARLY] val loss {v:.4} did not beat best {best_val:.4} ({bad_evals}/{})", cfg.patience);
                         if bad_evals >= cfg.patience {
                             early_stop = true;
                         }
@@ -1294,11 +1294,11 @@ mod inner {
                     qcfg.num_layers,
                 );
                 tel.write_all(line.as_bytes()).map_err(|e| format!("write telemetry: {e}"))?;
-                print!("{line}");
+                xdp_logging::print!("{line}");
             }
 
             if early_stop {
-                eprintln!("[EARLY] stopping at step {next_step}; best val loss {best_val:.4}");
+                xdp_logging::println!("[EARLY] stopping at step {next_step}; best val loss {best_val:.4}");
                 break;
             }
             if is_save {
@@ -1323,7 +1323,7 @@ mod inner {
             }
         }
         if total_skips > 0 {
-            eprintln!("[GUARD] run finished with {total_skips} skipped update(s)");
+            xdp_logging::warn!("[GUARD] run finished with {total_skips} skipped update(s)");
         }
         Ok(())
     }

@@ -14,8 +14,9 @@ cuda = ["rt_core/cuda", "models/cuda"]
 metal = ["rt_core/metal", "models/metal"]
 
 [dependencies]
-pyo3 = { version = "0.23", features = ["extension-module"] }
+pyo3 = { version = "0.23" }
 rt_core = { path = "../rt_core" }
 models = { path = "../models" }
 candle-core = "0.11"
 serde_json = "1"
+xdp_logging = { path = "../xdp_logging" }

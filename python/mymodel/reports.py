@@ -5,6 +5,7 @@ import json
 import traceback
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from .system_log import system_log
 
 
 class ReportLogger:
@@ -41,7 +42,7 @@ class ReportLogger:
             line = f"[XDP-REPORT][{lvl}][{stage}] {message}"
             if hint:
                 line += f" | Hint: {hint}"
-            print(line, flush=True)
+            system_log(line, lvl)
         return entry
 
     def info(self, stage: str, message: str, **kwargs) -> Dict[str, Any]:

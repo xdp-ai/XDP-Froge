@@ -26,6 +26,7 @@ __pycache__/
 /models/
 /runs/
 /reports/
+/build.log
 
 # IDE / OS
 .vscode/

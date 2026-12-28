@@ -232,7 +232,7 @@ pub mod train {
                     jnum(cfg.lr),
                 );
                 tel.write_all(line.as_bytes()).map_err(|e| format!("telemetry write: {e}"))?;
-                print!("{line}");
+                xdp_logging::print!("{line}");
             }
         }
 

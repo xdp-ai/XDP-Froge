@@ -144,6 +144,8 @@ def main():
     parser.add_argument("--model-dir", default="models/base_model", help="Where to store downloaded HF model")
     parser.add_argument("--datasets", nargs="*", default=DATASETS, help="HF datasets or local .jsonl files/folders")
     parser.add_argument("--data", default="data/train.bin", help="Path to u32_le .bin token shard")
+    parser.add_argument("--val-data", default=None, help="Optional separate u32_le validation shard")
+    parser.add_argument("--grpo-data", default=None, help="Optional GRPO JSONL path (auto-detects data/grpo.jsonl)")
     parser.add_argument("--out", default="runs/auto", help="Output directory for checkpoints & telemetry.jsonl")
     parser.add_argument("--steps", type=int, default=0, help="0 = auto from shard size")
     parser.add_argument("--seq-len", type=int, default=256)
@@ -181,11 +183,21 @@ def main():
             lora_r=args.lora_r,
             lora_alpha=args.lora_alpha,
             save_every=args.save_every,
+            val_data_path=args.val_data,
+            grpo_data_path=args.grpo_data,
         )
         mm.reports.info("train", f"Done. Telemetry: {tele}")
 
         if args.merge:
-            adapter = find_latest_adapter(Path(args.out))
+            grpo_best = Path(args.out) / "grpo" / "best" / "adapter.safetensors"
+            validation_best = Path(args.out) / "best" / "adapter.safetensors"
+            adapter = (
+                grpo_best
+                if grpo_best.is_file()
+                else validation_best
+                if validation_best.is_file()
+                else find_latest_adapter(Path(args.out))
+            )
             if adapter is None:
                 mm.reports.warn("merge", f"No adapter.safetensors found in {args.out}")
             else:
