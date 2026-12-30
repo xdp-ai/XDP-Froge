@@ -1625,6 +1625,9 @@ mod tests {
             rope_scaling: None,
             kv_cache_quant: false,
             fp8_enabled: false,
+            attn_logit_softcapping: None,
+            final_logit_softcapping: None,
+            hidden_act: None,
         };
         let device = candle_core::Device::Cpu;
         let mut tensors = HashMap::new();
