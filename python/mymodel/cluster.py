@@ -87,8 +87,8 @@ def auto_grow_layers(train_tokens: int) -> int:
 
 def auto_grad_accum_for_vram(vram_mb: int, seq_len: int, target_tokens_per_step: int = 4096) -> int:
     """Pick gradient-accumulation steps so effective batch fits VRAM."""
-    micro_bs = 1 if vram_mb < 8_000 else (2 if vram_mb < 16_000 else 4)
-    tokens_per_micro = micro_bs * seq_len
+    # The Rust loop runs one sequence per micro-step, so VRAM does not change the count.
+    tokens_per_micro = seq_len
     if tokens_per_micro <= 0:
         tokens_per_micro = 1
     return max(1, (target_tokens_per_step + tokens_per_micro - 1) // tokens_per_micro)

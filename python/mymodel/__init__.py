@@ -401,7 +401,7 @@ def train(
     replay_count = max(1, len(train_texts) // 100)
     for t in train_texts[:replay_count]:
         reservoir.add("text", t)
-    log(f"Forgetting guard: reservoir={reservoir.seen.get('text', 0)} examples, planner active")
+    log(f"Forgetting guard: reservoir={reservoir.seen.get('text', 0)} examples collected (replay is not wired into training yet)")
 
     # --- Run Rust training (keyword args, no positional ambiguity) ---------
     t0 = time.time()

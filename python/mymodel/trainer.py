@@ -107,7 +107,7 @@ def train(
     save_every: int = 50,
     log_every: int = 1,
     target_tokens_per_step: int = 4096,
-    grad_accum: int = 1,
+    grad_accum: Optional[int] = None,
     val_data_path: Optional[str] = None,
     grpo_data_path: Optional[str] = None,
     gradient_checkpointing: bool = False,
@@ -138,7 +138,6 @@ def train(
     unimplemented = [
         name for enabled, name in [
             (flash_attention, "flash_attention"),
-            (swa, "swa"),
             (fp8, "fp8"),
             (kv_cache_quant, "kv_cache_quant"),
             (qlora, "qlora"),
@@ -161,7 +160,7 @@ def train(
             seq_len = 128
 
     # Auto-compute grad_accum from VRAM if not specified
-    if grad_accum <= 1:
+    if grad_accum is None or grad_accum <= 0:
         gpus = detect_gpus()
         if gpus:
             min_free = min(g["free_vram_mb"] for g in gpus)
@@ -235,9 +234,9 @@ def train(
             swa,
             fp8,
             world_size,
-            curriculum,
             kv_cache_quant,
             qlora,
+            curriculum,
         )
     finally:
         stop_tail.set()
@@ -255,7 +254,7 @@ def train(
 
 
 def _swa_average(out_dir: str, keep_last: int = 5) -> None:
-    """Stochastic Weight Averaging: average the last N checkpoints into `best/adapter.safetensors`."""
+    """Stochastic Weight Averaging: average the last N checkpoints into `swa/adapter.safetensors`."""
     try:
         from safetensors import safe_open
         from safetensors.numpy import save_file
@@ -286,7 +285,10 @@ def _swa_average(out_dir: str, keep_last: int = 5) -> None:
         stacked = np.stack(vals, axis=0)
         averaged[key] = np.mean(stacked, axis=0)
 
-    best_dir = root / "best"
+    if len(selected) < 2:
+        system_log("SWA skipped: need at least 2 checkpoints", "WARNING")
+        return
+    best_dir = root / "swa"  # never overwrite the validation-selected best/
     best_dir.mkdir(parents=True, exist_ok=True)
     save_file(averaged, str(best_dir / "adapter.safetensors"), metadata={"format": "np"})
     (best_dir / "trainer_state.json").write_text(

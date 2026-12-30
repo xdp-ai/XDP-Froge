@@ -776,27 +776,34 @@ impl CausalLM for GenericCausalLM {
         let num_heads = self.cfg.num_attention_heads;
         let num_kv_heads = self.cfg.kv_heads();
         let kv_dim = num_kv_heads * head_dim;
-        let _q_bias = self.cfg.attention_bias;
         let dev = self.device;
         let candle_dev = dev.to_candle()?;
         let dtype = self.embed_tokens.weight().dtype();
         let _start_idx = self.layers.len();
 
         for _ in 0..add_layers {
-            // Identity-safe: q/k/v/o start as near-zero so attention output ~0 -> residual x + 0 = x.
-            // down_proj zero-init so MLP residual ~0 -> x + 0 = x.
-            // gate/up can be small random; they get gated by down_proj=0 anyway.
+            // Identity-safe: o_proj and down_proj are zero, so the block starts as x -> x.
+            // The rest is random so that gradients can reach the zeroed outputs.
             let zeros_hh = candle_core::Tensor::zeros((h, h), dtype, &candle_dev)?;
-            let zeros_hk = candle_core::Tensor::zeros((kv_dim, h), dtype, &candle_dev)?;
-            let zeros_hi = candle_core::Tensor::zeros((i, h), dtype, &candle_dev)?;
+            let random = |rows: usize, cols: usize| -> Result<candle_core::Tensor> {
+                Ok(candle_core::Tensor::randn(0f32, 0.02f32, (rows, cols), &candle_dev)?
+                    .to_dtype(dtype)?)
+            };
+            let bias = |len: usize| -> Result<Option<candle_core::Tensor>> {
+                if self.cfg.attention_bias {
+                    Ok(Some(candle_core::Tensor::zeros(len, dtype, &candle_dev)?))
+                } else {
+                    Ok(None)
+                }
+            };
             let ones_h = candle_core::Tensor::ones(h, dtype, &candle_dev)?;
             let zeros_ih = candle_core::Tensor::zeros((h, i), dtype, &candle_dev)?;
 
             let attn = Attention {
-                q_proj: MaybeLoRA::Base(Linear::new(zeros_hh.clone(), None)),
-                k_proj: MaybeLoRA::Base(Linear::new(zeros_hk.clone(), None)),
-                v_proj: MaybeLoRA::Base(Linear::new(zeros_hk, None)),
-                o_proj: MaybeLoRA::Base(Linear::new(zeros_hh, None)), // zero-init: identity residual
+                q_proj: MaybeLoRA::Base(Linear::new(random(h, h)?, bias(h)?)),
+                k_proj: MaybeLoRA::Base(Linear::new(random(kv_dim, h)?, bias(kv_dim)?)),
+                v_proj: MaybeLoRA::Base(Linear::new(random(kv_dim, h)?, bias(kv_dim)?)),
+                o_proj: MaybeLoRA::Base(Linear::new(zeros_hh, bias(h)?)), // zero-init: identity residual
                 num_heads,
                 num_kv_heads,
                 head_dim,
@@ -804,8 +811,8 @@ impl CausalLM for GenericCausalLM {
                 attn_logit_softcapping: self.cfg.attn_logit_softcapping,
             };
             let mlp = Mlp {
-                gate_proj: MaybeLoRA::Base(Linear::new(zeros_hi.clone(), None)),
-                up_proj: MaybeLoRA::Base(Linear::new(zeros_hi, None)),
+                gate_proj: MaybeLoRA::Base(Linear::new(random(i, h)?, None)),
+                up_proj: MaybeLoRA::Base(Linear::new(random(i, h)?, None)),
                 down_proj: MaybeLoRA::Base(Linear::new(zeros_ih, None)), // zero-init: identity residual
                 use_swiglu: self.cfg.use_swiglu,
             };

@@ -1016,7 +1016,6 @@ fn train_rust(
     // These options are accepted by the API but have no implementation yet.
     for (requested, name) in [
         (flash_attention, "flash_attention"),
-        (swa, "swa"),
         (fp8, "fp8"),
         (kv_cache_quant, "kv_cache_quant"),
         (qlora, "qlora"),
@@ -1101,7 +1100,7 @@ fn train_rust(
 
     // Auto-resume from the latest valid `checkpoint-<step>/adapter.safetensors` in `out_dir`.
     let mut start_step: usize = 0;
-    let mut last_ckpt: Option<std::path::PathBuf> = None;
+    let mut recent_ckpts: Vec<std::path::PathBuf> = Vec::new();
     let mut candidates = Vec::new();
     for entry in std::fs::read_dir(out).map_err(|error| PyRuntimeError::new_err(error.to_string()))? {
         let entry = entry.map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
@@ -1136,7 +1135,7 @@ fn train_rust(
                 .map_err(to_py_err)?;
             if loaded > 0 {
                 start_step = step_num.min(total_steps);
-                last_ckpt = Some(ckpt_path.clone());
+                recent_ckpts.push(ckpt_path.clone());
                 if step_num < total_steps {
                     let state_path = ckpt_path.join("trainer_state.json");
                     let optimizer_path = ckpt_path.join("optimizer.safetensors");
@@ -1259,7 +1258,7 @@ fn train_rust(
 
     println!(
         "[AutoPlan] gpus={} | devices={:?} | dtype={} | seq_len={} | grad_accum={} | train_seqs={} | val_seqs={} | steps={} (start={}) | save_every={}",
-        plan.world_size, plan.devices, plan.dtype, seq_len, eff_accum, train_count, val_count, total_steps, start_step + 1, save_every
+        1, device, plan.dtype, seq_len, eff_accum, train_count, val_count, total_steps, start_step + 1, save_every
     );
 
     for step in start_step..total_steps {
@@ -1431,13 +1430,16 @@ fn train_rust(
                 })?;
                 let ckpt_dir =
                     save_training_checkpoint(model.as_ref(), &opt, out, step + 1, &state)?;
-                if let Some(previous) = last_ckpt.take() {
+                // SWA averages the last 5 checkpoints, so keep them on disk.
+                recent_ckpts.retain(|p| p != &ckpt_dir);
+                recent_ckpts.push(ckpt_dir.clone());
+                while recent_ckpts.len() > if swa { 5 } else { 1 } {
+                    let previous = recent_ckpts.remove(0);
                     if previous != ckpt_dir && previous.exists() {
                         std::fs::remove_dir_all(&previous)
                             .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
                     }
                 }
-                last_ckpt = Some(ckpt_dir.clone());
                 println!("[SAVED] {}", ckpt_dir.display());
             }
             continue;
@@ -1512,7 +1514,7 @@ fn train_rust(
             "lr": cur_lr,
             "lr_action": lr_action,
             "grad_accum": eff_accum,
-            "gpus": plan.world_size,
+            "gpus": 1,
             "dtype": plan.dtype,
             "tokens": total_tokens,
             "tok_s": tok_s,
@@ -1527,7 +1529,7 @@ fn train_rust(
         if (step + 1) % log_every.max(1) == 0 || step == 0 || (step + 1) == total_steps {
             println!(
                 "step {}/{} | gpus={} | accum={} | loss={:.4} (ema {:.4}) | ppl={:.2} (ema {:.2}) | lr={:.2e} | tok/s={:.1} (avg {:.1}) | ms={:.1} | eta={:.0}s",
-                step + 1, total_steps, plan.world_size, eff_accum, loss_val, ema_loss, ppl, ema_ppl, cur_lr, tok_s, avg_tok_s, step_dt * 1000.0, eta_s
+                step + 1, total_steps, 1, eff_accum, loss_val, ema_loss, ppl, ema_ppl, cur_lr, tok_s, avg_tok_s, step_dt * 1000.0, eta_s
             );
         }
 
@@ -1546,7 +1548,11 @@ fn train_rust(
             })?;
             let ckpt_dir =
                 save_training_checkpoint(model.as_ref(), &opt, out, step + 1, &state)?;
-            if let Some(prev) = last_ckpt.take() {
+            // SWA averages the last 5 checkpoints, so keep them on disk.
+            recent_ckpts.retain(|p| p != &ckpt_dir);
+            recent_ckpts.push(ckpt_dir.clone());
+            while recent_ckpts.len() > if swa { 5 } else { 1 } {
+                let prev = recent_ckpts.remove(0);
                 if prev != ckpt_dir && prev.exists() {
                     std::fs::remove_dir_all(&prev)
                         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
@@ -1554,7 +1560,6 @@ fn train_rust(
                 }
             }
             println!("[SAVED] {}", ckpt_dir.display());
-            last_ckpt = Some(ckpt_dir);
         }
 
         if early_stopping_enabled && bad_evals >= 5 {

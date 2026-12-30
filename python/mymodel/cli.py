@@ -1,6 +1,7 @@
 """Unified CLI for MyModel: `python -m mymodel {doctor,train,merge,report}`."""
 
 import argparse
+import json
 import os
 import shutil
 from pathlib import Path
@@ -98,7 +99,7 @@ def cmd_train(args):
             lora_alpha=args.lora_alpha,
             lora_dropout=args.lora_dropout,
             save_every=args.save_every,
-            grad_accum=args.grad_accum if args.grad_accum is not None else 1,
+            grad_accum=args.grad_accum,
             val_data_path=args.val_data,
             grpo_data_path=args.grpo_data,
             gradient_checkpointing=args.gradient_checkpointing,
@@ -187,6 +188,7 @@ def cmd_merge(args):
         model.merge_lora()
         if args.grow_layers and args.grow_layers > 0:
             grown = model.merge_and_grow(args.grow_layers)
+            grown_total = model.num_layers
             reports.info(
                 "merge",
                 f"Merged LoRA and grew model by {args.grow_layers} layer(s); total layers now {grown}",
@@ -199,6 +201,12 @@ def cmd_merge(args):
             src = base / fname
             if src.exists():
                 shutil.copy2(src, out / fname)
+        if args.grow_layers and args.grow_layers > 0:
+            cfg_path = out / "config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["num_hidden_layers"] = grown_total
+            cfg.pop("layer_types", None)
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
         reports.info("merge", f"Merged model saved to {out}")
     except Exception as exc:
         reports.capture_exception("merge", exc)
