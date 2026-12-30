@@ -1044,10 +1044,6 @@ fn train_rust(
     if removed_dups > 0 {
         println!("[Dedup] kept={unique_seqs} unique sequences, removed={removed_dups} duplicates");
     }
-    let total_steps = match steps {
-        Some(s) if s > 0 => s,
-        _ => shard.num_sequences,
-    };
     let separate_val_shard = if let Some(path) = val_data_path {
         let mut val_shard =
             rt_core::PackedShard::from_bin(Path::new(&path), seq_len).map_err(to_py_err)?;
@@ -1070,6 +1066,11 @@ fn train_rust(
         shard.num_sequences.saturating_sub(val_count)
     };
     let early_stopping_enabled = val_count >= 10;
+    // Auto steps = one pass over the training sequences: each step consumes `grad_accum` of them.
+    let total_steps = match steps {
+        Some(s) if s > 0 => s,
+        _ => train_count.div_ceil(grad_accum.max(1)).max(1),
+    };
 
     let mut model = ModelRegistry::load(Path::new(model_dir), dtype, device).map_err(to_py_err)?;
     let targets = lora_targets.unwrap_or_else(|| {
