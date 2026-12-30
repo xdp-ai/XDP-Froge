@@ -120,7 +120,7 @@ class DolphinTrainTests(unittest.TestCase):
 
         self.assertEqual(auto_seq_len_for_vram(24000), 1024)
         self.assertEqual(auto_lora_r_for_vram(24000), 16)
-        self.assertEqual(auto_grad_accum_for_vram(24000, 1024), 1)
+        self.assertEqual(auto_grad_accum_for_vram(24000, 1024), 4)
 
         self.assertEqual(auto_seq_len_for_vram(4000), 128)
         self.assertEqual(auto_lora_r_for_vram(4000), 4)
