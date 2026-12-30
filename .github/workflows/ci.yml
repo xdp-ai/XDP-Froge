@@ -118,8 +118,8 @@ jobs:
 
           kwargs = dict(out_dir=str(root / "run"), seq_len=8, save_every=5,
                         target_tokens_per_step=16, lora_r=2, lora_alpha=4.0)
-          mm.train(str(model), str(root / "train.bin"), steps=5, **kwargs)
-          mm.train(str(model), str(root / "train.bin"), steps=10, **kwargs)
+          mm.trainer.train(str(model), str(root / "train.bin"), steps=5, **kwargs)
+          mm.trainer.train(str(model), str(root / "train.bin"), steps=10, **kwargs)
           assert (root / "run" / "checkpoint-10" / "optimizer.safetensors").is_file()
           PY
 
