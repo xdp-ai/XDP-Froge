@@ -2,9 +2,9 @@ name: XDP-Forge CI
 
 on:
   push:
-    branches: ["main", "master"]
+    branches: ["main", "master", "feature/finish-flags", "feature/e2e-and-docs"]
   pull_request:
-    branches: ["main", "master"]
+    branches: ["main", "master", "feature/finish-flags", "feature/e2e-and-docs"]
   workflow_dispatch:
 
 permissions:
@@ -56,8 +56,17 @@ jobs:
       - name: Run Rust tests
         run: cargo test --workspace
 
+      - name: Run gradient checkpointing prototype
+        run: cargo run --example checkpoint_proto -p rt_core
+
       - name: Run Python tests
         run: python -m unittest discover -s tests -v
+
+      - name: Run e2e gradient checkpointing smoke test
+        env:
+          PYTHONPATH: python
+        run: |
+          python -m unittest tests.e2e_smoke_test -v
 
       - name: Run Cargo Clippy
         run: cargo clippy -p rt_core -p models -p py_backend --all-targets

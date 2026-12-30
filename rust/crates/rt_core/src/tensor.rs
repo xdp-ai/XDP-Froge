@@ -3,6 +3,7 @@
 use crate::device::{DType, Device};
 use crate::Result;
 use candle_core::D;
+use candle_nn::ops;
 
 #[derive(Clone, Debug)]
 pub struct Tensor {
@@ -102,8 +103,9 @@ impl Tensor {
     }
 
     pub fn softmax_last_dim(&self) -> Result<Self> {
-        Ok(Self::from_candle(candle_nn::ops::softmax_last_dim(
+        Ok(Self::from_candle(candle_nn::ops::softmax(
             &self.inner,
+            candle_core::D::Minus1,
         )?))
     }
 
@@ -121,14 +123,18 @@ impl Tensor {
     }
 
     pub fn cross_entropy(logits: &Self, targets: &Self) -> Result<Self> {
-        let l = logits.inner.to_dtype(candle_core::DType::F32)?;
-        let loss = candle_nn::loss::cross_entropy(&l, &targets.inner)?;
-        Ok(Self::from_candle(loss))
+        Self::cross_entropy_smooth(logits, targets, 0.0)
     }
 
     /// Memory-saving chunked cross-entropy over the sequence/batch dimension.
     /// Splits flattened `[N, vocab]` logits into slices of `chunk_size` rows.
-    pub fn chunked_cross_entropy(logits: &Self, targets: &Self, chunk_size: usize) -> Result<Self> {
+    /// If `label_smoothing > 0`, applies label smoothing: (1-eps)*NLL + eps*mean_log_probs.
+    pub fn chunked_cross_entropy(
+        logits: &Self,
+        targets: &Self,
+        chunk_size: usize,
+        label_smoothing: f64,
+    ) -> Result<Self> {
         let (n, vocab) = if logits.inner.rank() == 3 {
             let (b, s, v) = logits.inner.dims3()?;
             (b * s, v)
@@ -136,14 +142,7 @@ impl Tensor {
             logits.inner.dims2()?
         };
         let cs = chunk_size.max(1);
-        if n <= cs {
-            let flat_l = logits.inner.reshape((n, vocab))?;
-            let flat_t = targets.inner.reshape((n,))?;
-            return Self::cross_entropy(
-                &Self::from_candle(flat_l),
-                &Self::from_candle(flat_t),
-            );
-        }
+        let eps = label_smoothing.clamp(0.0, 1.0);
         let flat_l = logits.inner.reshape((n, vocab))?;
         let flat_t = targets.inner.reshape((n,))?;
         let mut weighted_sum: Option<candle_core::Tensor> = None;
@@ -152,15 +151,41 @@ impl Tensor {
             let len = (n - start).min(cs);
             let lc = flat_l.narrow(0, start, len)?.to_dtype(candle_core::DType::F32)?;
             let tc = flat_t.narrow(0, start, len)?;
-            let chunk_loss = candle_nn::loss::cross_entropy(&lc, &tc)?;
-            let scaled = (chunk_loss * (len as f64 / n as f64))?;
+            let chunk_loss = Self::cross_entropy_smooth(
+                &Self::from_candle(lc),
+                &Self::from_candle(tc),
+                eps,
+            )?;
+            // Stay in tensor ops so gradients can flow back to the logits.
+            let part = chunk_loss.inner.affine(len as f64 / n as f64, 0.0)?;
             weighted_sum = Some(match weighted_sum {
-                Some(acc) => (acc + scaled)?,
-                None => scaled,
+                Some(sum) => sum.add(&part)?,
+                None => part,
             });
             start += len;
         }
-        Ok(Self::from_candle(weighted_sum.unwrap()))
+        match weighted_sum {
+            Some(loss) => Ok(Self::from_candle(loss)),
+            None => Ok(Self::from_candle(candle_core::Tensor::new(0f32, flat_l.device())?)),
+        }
+    }
+
+    /// Cross-entropy with optional label smoothing.
+    pub fn cross_entropy_smooth(logits: &Self, targets: &Self, eps: f64) -> Result<Self> {
+        let l = logits.inner.to_dtype(candle_core::DType::F32)?;
+        let log_probs = ops::log_softmax(&l, candle_core::D::Minus1)?;
+        let dims = l.dims2()?;
+        let (rows, _vocab) = (dims.0, dims.1);
+        // NLL: -log_probs[target]; gather needs indices of shape [rows, 1].
+        let targets_inner = targets
+            .inner
+            .to_dtype(candle_core::DType::I64)?
+            .reshape((rows, 1))?;
+        let nll = log_probs.gather(&targets_inner, 1)?.mean_all()?.neg()?;
+        // Smooth term: mean of all log_probs (encourages uniform distribution)
+        let smooth = log_probs.mean_all()?.neg()?;
+        let loss = (nll.affine(1.0 - eps, 0.0)? + smooth.affine(eps, 0.0)?)?;
+        Ok(Self::from_candle(loss))
     }
 
     pub fn item_f32(&self) -> Result<f32> {

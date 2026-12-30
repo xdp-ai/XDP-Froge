@@ -283,6 +283,10 @@ mod tests {
         assert_eq!(plan.to_layers, 8);
         assert_eq!(plan.zero_init_tensors.len(), 4);
 
+        assert!(gate_accepts(2.0, 2.08, 0.05));
+        assert!(!gate_accepts(2.0, 2.15, 0.05));
+    }
+
     #[test]
     fn validate_tokens_rejects_text_and_short_shards() {
         // Valid byte-fallback ids (byte+2) for "ok".
@@ -309,9 +313,5 @@ mod tests {
         assert_eq!(anchor_l2(&[1.0, 2.0], &[1.0, 2.0], 0.5).unwrap(), 0.0);
         assert!((anchor_l2(&[2.0], &[0.0], 0.5).unwrap() - 2.0).abs() < 1e-12);
         assert!(anchor_l2(&[1.0], &[1.0, 2.0], 0.5).is_err());
-    }
-
-        assert!(gate_accepts(2.0, 2.08, 0.05));
-        assert!(!gate_accepts(2.0, 2.15, 0.05));
     }
 }

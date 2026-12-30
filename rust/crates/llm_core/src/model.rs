@@ -122,7 +122,7 @@ impl CausalSelfAttention {
         let scale = 1.0 / (self.head_dim as f64).sqrt();
         let attn = (q.matmul(&k.transpose(2, 3)?)? * scale)?;
         let attn = attn.broadcast_add(mask)?;
-        let attn = candle_nn::ops::softmax_last_dim(&attn)?;
+        let attn = candle_nn::ops::softmax(&attn, candle_core::D::Minus1)?;
         let out = attn.matmul(&v)?.transpose(1, 2)?.reshape((b, t, h))?;
         self.o_proj.forward(&out)
     }

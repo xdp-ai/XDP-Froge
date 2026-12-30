@@ -1,0 +1,6 @@
+<|im_start|>system
+You are Dolphin, created by Eric Hartford. You are a helpful assistant.<|im_end|>
+<|im_start|>user
+ما هي عاصمة السعودية؟<|im_end|>
+<|im_start|>assistant
+العاصمة هي الرياض.<|im_end|>

@@ -26,12 +26,36 @@ pub trait CausalLM: Send {
         cache: &mut KvCache,
         start_pos: usize,
     ) -> Result<Tensor>;
-    fn inject_lora(&mut self, targets: &[String], r: usize, alpha: f64) -> Result<usize>;
+    fn inject_lora(&mut self, targets: &[String], r: usize, alpha: f64, dropout: f64) -> Result<usize>;
     fn merge_lora(&mut self) -> Result<()>;
+    fn expand_layers(&mut self, add_layers: usize) -> Result<usize>;
+    fn merge_and_grow(&mut self, add_layers: usize) -> Result<usize>;
     fn trainable_vars(&self) -> Vec<Var>;
     fn named_tensors(&self) -> std::collections::HashMap<String, candle_core::Tensor>;
     fn named_lora_tensors(&self) -> std::collections::HashMap<String, candle_core::Tensor> {
         std::collections::HashMap::new()
+    }
+    /// Forward with gradient checkpointing. Returns logits and the detached
+    /// input of each layer. Default: no checkpointing (just calls `forward`).
+    fn forward_checkpointed(
+        &self,
+        input_ids: &Tensor,
+    ) -> Result<(Tensor, Vec<candle_core::Tensor>)> {
+        let logits = self.forward(input_ids)?;
+        Ok((logits, Vec::new()))
+    }
+    /// Manual backward pass for gradient checkpointing.
+    /// `detached_inputs[i]` is the detached input to layer `i`.
+    /// `dloss_dlogits` is dLoss/dLogits.
+    /// Returns gradients for each entry in `trainable_vars()` (same order).
+    fn backward_checkpointed(
+        &self,
+        _detached_inputs: &[candle_core::Tensor],
+        _dloss_dlogits: &candle_core::Tensor,
+    ) -> Result<Vec<Option<candle_core::Tensor>>> {
+        Err(rt_core::RtError::Candle(candle_core::Error::Msg(
+            "backward_checkpointed not implemented for this model".into(),
+        )))
     }
     fn save_safetensors(&self, path: &Path) -> Result<()> {
         let tensors = self.named_tensors();

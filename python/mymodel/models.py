@@ -5,11 +5,13 @@ from .tensor import Tensor
 
 
 def supported_model_types():
+    if _C is None:
+        return ["auto"]
     return list(_C.supported_model_types())
 
 
 class CausalLM:
-    def __init__(self, inner: _C.Model):
+    def __init__(self, inner):
         self._inner = inner
 
     @property
@@ -53,11 +55,17 @@ class CausalLM:
             )
         )
 
-    def inject_lora(self, targets, r: int = 8, alpha: float = 16.0) -> int:
-        return self._inner.inject_lora(list(targets), r, alpha)
+    def inject_lora(self, targets, r: int = 8, alpha: float = 16.0, dropout: float = 0.0) -> int:
+        return self._inner.inject_lora(list(targets), r, alpha, dropout)
 
     def merge_lora(self) -> None:
         self._inner.merge_lora()
+
+    def expand_layers(self, add_layers: int = 1) -> int:
+        return self._inner.expand_layers(add_layers)
+
+    def merge_and_grow(self, add_layers: int = 1) -> int:
+        return self._inner.merge_and_grow(add_layers)
 
     def save_safetensors(self, path: str) -> None:
         self._inner.save_safetensors(str(path))
@@ -105,4 +113,6 @@ class CausalLM:
 class AutoModel:
     @staticmethod
     def from_pretrained(model_dir: str, dtype: str = "f16", device: str = "cpu") -> CausalLM:
+        if _C is None:
+            raise RuntimeError("Rust backend not available; cannot load model")
         return CausalLM(_C.Model.load(str(model_dir), dtype, device))

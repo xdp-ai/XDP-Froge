@@ -553,6 +553,13 @@ def _fmt(v, d=4):
     return "—" if v is None else f"{v:.{d}f}"
 
 
+def _fmt_params(n):
+    for size, unit in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
+        if n >= size:
+            return f"{n / size:.2f}{unit}"
+    return str(n)
+
+
 def _delta(cur, prev, lower_is_better=True):
     if cur is None or prev is None:
         return ""

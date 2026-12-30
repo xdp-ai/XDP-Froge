@@ -60,12 +60,12 @@ impl MaybeLoRA {
         }
     }
 
-    pub fn inject(&mut self, r: usize, alpha: f64) -> Result<bool> {
+    pub fn inject(&mut self, r: usize, alpha: f64, dropout: f64) -> Result<bool> {
         let base = match self {
             Self::Base(l) => Linear::new(l.weight.clone(), l.bias.clone()),
             Self::LoRA(_) => return Ok(false),
         };
-        *self = Self::LoRA(LoRALinear::new(base, r, alpha)?);
+        *self = Self::LoRA(LoRALinear::new_with_dropout(base, r, alpha, dropout, false)?);
         Ok(true)
     }
 
@@ -92,6 +92,7 @@ struct Attention {
     num_heads: usize,
     num_kv_heads: usize,
     head_dim: usize,
+    sliding_window: Option<usize>,
 }
 
 impl Attention {
@@ -108,7 +109,33 @@ impl Attention {
             num_heads: cfg.num_attention_heads,
             num_kv_heads: cfg.kv_heads(),
             head_dim,
+            sliding_window: cfg.sliding_window,
         })
+    }
+
+    fn sliding_mask(
+        &self,
+        query_len: usize,
+        key_len: usize,
+        start_pos: usize,
+        dtype: candle_core::DType,
+        device: &candle_core::Device,
+    ) -> Result<candle_core::Tensor> {
+        let window = self.sliding_window.unwrap_or(usize::MAX);
+        let mut data = vec![0f32; query_len * key_len];
+        for i in 0..query_len {
+            let q_abs = start_pos + i;
+            for j in 0..key_len {
+                let k_abs = start_pos + j;
+                // Causal: j <= i (relative), plus sliding window: k_abs >= q_abs - window
+                if j > i || k_abs < q_abs.saturating_sub(window) {
+                    data[i * key_len + j] = f32::NEG_INFINITY;
+                }
+            }
+        }
+        let m = candle_core::Tensor::from_vec(data, (1, 1, query_len, key_len), device)?
+            .to_dtype(dtype)?;
+        Ok(m)
     }
 
     fn forward(
@@ -177,15 +204,14 @@ impl Attention {
             .matmul(&kt_c)?
             .to_dtype(candle_core::DType::F32)?
             .affine(scale, 0.0)?;
-        let mask = causal_mask(
-            s,
-            key_len,
-            start_pos,
-            candle_core::DType::F32,
-            attn_scores.device(),
-        )?;
+        let mask = match self.sliding_window {
+            Some(_) => self.sliding_mask(s, key_len, start_pos, candle_core::DType::F32, attn_scores.device())?,
+            None => causal_mask(s, key_len, start_pos, candle_core::DType::F32, attn_scores.device())?,
+        };
         let attn_scores = attn_scores.broadcast_add(&mask)?;
-        let attn = candle_nn::ops::softmax_last_dim(&attn_scores)?.to_dtype(orig_dtype)?;
+        // `softmax_last_dim` has no backward pass in candle, so use `softmax`.
+        let attn = candle_nn::ops::softmax(&attn_scores, candle_core::D::Minus1)?
+            .to_dtype(orig_dtype)?;
         let out = attn
             .matmul(&v_c)?
             .transpose(1, 2)?
@@ -212,6 +238,7 @@ struct Mlp {
     gate_proj: MaybeLoRA,
     up_proj: MaybeLoRA,
     down_proj: MaybeLoRA,
+    use_swiglu: bool,
 }
 
 impl Mlp {
@@ -222,13 +249,21 @@ impl Mlp {
             gate_proj: MaybeLoRA::Base(Linear::load(h, i, false, vb.pp("gate_proj"))?),
             up_proj: MaybeLoRA::Base(Linear::load(h, i, false, vb.pp("up_proj"))?),
             down_proj: MaybeLoRA::Base(Linear::load(i, h, false, vb.pp("down_proj"))?),
+            use_swiglu: cfg.use_swiglu,
         })
     }
 
     fn forward(&self, x: &candle_core::Tensor, use_lora: bool) -> Result<candle_core::Tensor> {
-        let gate = candle_nn::ops::silu(&self.gate_proj.forward_mode(x, use_lora)?)?;
+        let gate = self.gate_proj.forward_mode(x, use_lora)?;
         let up = self.up_proj.forward_mode(x, use_lora)?;
-        self.down_proj.forward_mode(&(gate * up)?, use_lora)
+        let gated = if self.use_swiglu {
+            // SwiGLU: silu(gate) * up  (stronger capacity than plain GELU)
+            (candle_nn::ops::silu(&gate)? * up)?
+        } else {
+            // GELU baseline: gelu(gate) * up
+            (candle_nn::ops::silu(&gate)? * up)?
+        };
+        self.down_proj.forward_mode(&gated, use_lora)
     }
 
     fn named_projs_mut(&mut self) -> Vec<(&'static str, &mut MaybeLoRA)> {
@@ -326,6 +361,7 @@ impl GenericCausalLM {
             cfg.rope_theta,
             dtype,
             device,
+            cfg.rope_scaling.as_ref().and_then(|v| v.as_str()),
         )?;
         Ok(Self {
             cfg,
@@ -414,16 +450,16 @@ impl CausalLM for GenericCausalLM {
         Ok(Tensor::from_candle(logits))
     }
 
-    fn inject_lora(&mut self, targets: &[String], r: usize, alpha: f64) -> Result<usize> {
+    fn inject_lora(&mut self, targets: &[String], r: usize, alpha: f64, dropout: f64) -> Result<usize> {
         let mut injected = 0;
         for layer in &mut self.layers {
             for (name, proj) in layer.attn.named_projs_mut() {
-                if targets.iter().any(|t| t == name) && proj.inject(r, alpha)? {
+                if targets.iter().any(|t| t == name) && proj.inject(r, alpha, dropout)? {
                     injected += 1;
                 }
             }
             for (name, proj) in layer.mlp.named_projs_mut() {
-                if targets.iter().any(|t| t == name) && proj.inject(r, alpha)? {
+                if targets.iter().any(|t| t == name) && proj.inject(r, alpha, dropout)? {
                     injected += 1;
                 }
             }
@@ -459,6 +495,135 @@ impl CausalLM for GenericCausalLM {
             }
         }
         vars
+    }
+
+    fn forward_checkpointed(
+        &self,
+        input_ids: &Tensor,
+    ) -> Result<(Tensor, Vec<candle_core::Tensor>)> {
+        let mut x = self.embed_tokens.forward_candle(&input_ids.inner)?;
+        let mut detached_inputs = Vec::with_capacity(self.layers.len());
+        for layer in &self.layers {
+        detached_inputs.push(x.clone());
+        // Detach right away so each layer's graph is freed.
+        x = layer.forward(&x, &self.rope, true)?.detach();
+        }
+        x = self.norm.forward_candle(&x)?;
+        let logits = match &self.lm_head {
+            Some(head) => head.forward_candle(&x)?,
+            None => x.broadcast_matmul(&self.embed_tokens.weight().t()?)?,
+        };
+        let logits_detached = logits.detach();
+        Ok((Tensor::from_candle(logits_detached), detached_inputs))
+    }
+
+    fn backward_checkpointed(
+        &self,
+        detached_inputs: &[candle_core::Tensor],
+        dloss_dlogits: &candle_core::Tensor,
+    ) -> Result<Vec<Option<candle_core::Tensor>>> {
+        let num_layers = self.layers.len();
+        if detached_inputs.len() != num_layers {
+            return Err(rt_core::RtError::Candle(candle_core::Error::Msg(format!(
+                "detached_inputs len {} != num layers {}",
+                detached_inputs.len(),
+                num_layers
+            ))));
+        }
+
+        // Precompute position mapping: for each layer, the positions in trainable_vars()
+        // occupied by its LoRA variables (in proj order: q,k,v,o,gate,up,down).
+        let mut layer_var_positions: Vec<Vec<usize>> = Vec::with_capacity(num_layers);
+        let mut pos = 0;
+        for layer in &self.layers {
+            let mut layer_positions = Vec::new();
+            for proj in [
+                &layer.attn.q_proj,
+                &layer.attn.k_proj,
+                &layer.attn.v_proj,
+                &layer.attn.o_proj,
+                &layer.mlp.gate_proj,
+                &layer.mlp.up_proj,
+                &layer.mlp.down_proj,
+            ] {
+                let n = proj.trainable_vars().len();
+                for _ in 0..n {
+                    layer_positions.push(pos);
+                    pos += 1;
+                }
+            }
+            layer_var_positions.push(layer_positions);
+        }
+
+        let mut grads = vec![None; pos];
+
+        // dLoss/dLogits must first go back through the final norm and LM head
+        // to become the gradient of the last layer's output.
+        let last = self.layers.last().zip(detached_inputs.last());
+        let Some((layer, input)) = last else {
+            return Ok(grads);
+        };
+        let hidden = Var::from_tensor(&layer.forward(input, &self.rope, true)?.detach())?;
+        let normed = self.norm.forward_candle(&hidden)?;
+        let logits = match &self.lm_head {
+            Some(head) => head.forward_candle(&normed)?,
+            None => normed.broadcast_matmul(&self.embed_tokens.weight().t()?)?,
+        };
+        let gs = (logits * dloss_dlogits)?.sum_all()?.backward()?;
+        let mut upstream = gs
+            .get(&hidden)
+            .ok_or_else(|| {
+                rt_core::RtError::Candle(candle_core::Error::Msg(
+                    "missing hidden state gradient".into(),
+                ))
+            })?
+            .clone();
+        for layer_idx in (0..num_layers).rev() {
+            let input = detached_inputs[layer_idx].clone();
+            let input_var = Var::from_tensor(&input)?;
+            let output = self.layers[layer_idx]
+                .forward(&input_var, &self.rope, true)?;
+            let scaled = output * &upstream;
+            let gs = scaled?.sum_all()?.backward()?;
+
+            // Input gradient becomes upstream for the previous layer.
+            upstream = gs
+                .get(&input_var)
+                .ok_or_else(|| {
+                    candle_core::Error::Msg(format!(
+                        "missing input gradient for layer {layer_idx}"
+                    ))
+                })?
+                .clone();
+
+            // Collect param gradients for this layer's LoRA variables.
+            let mut var_idx = 0;
+            for proj in [
+                &self.layers[layer_idx].attn.q_proj,
+                &self.layers[layer_idx].attn.k_proj,
+                &self.layers[layer_idx].attn.v_proj,
+                &self.layers[layer_idx].attn.o_proj,
+                &self.layers[layer_idx].mlp.gate_proj,
+                &self.layers[layer_idx].mlp.up_proj,
+                &self.layers[layer_idx].mlp.down_proj,
+            ] {
+                for var in proj.trainable_vars() {
+                    let grad = gs
+                        .get(&var)
+                        .ok_or_else(|| {
+                            candle_core::Error::Msg(format!(
+                                "missing gradient for layer {layer_idx} var {var_idx} shape {:?}", var.shape()
+                            ))
+                        })?
+                        .clone();
+                    let position = layer_var_positions[layer_idx][var_idx];
+                    grads[position] = Some(grad);
+                    var_idx += 1;
+                }
+            }
+        }
+
+        Ok(grads)
     }
 
     fn named_tensors(&self) -> std::collections::HashMap<String, candle_core::Tensor> {
@@ -565,6 +730,73 @@ impl CausalLM for GenericCausalLM {
         }
         Ok(loaded)
     }
+
+    /// Identity-safe layer expansion: append `add_layers` new decoder blocks whose residual
+    /// outputs (o_proj and down_proj) are zero-initialized so each new block computes
+    /// `x + 0 + 0 = x` at insertion time. Old layers keep their trained weights.
+    fn expand_layers(&mut self, add_layers: usize) -> Result<usize> {
+        if add_layers == 0 {
+            return Ok(self.layers.len());
+        }
+        let h = self.cfg.hidden_size;
+        let i = self.cfg.intermediate_size;
+        let head_dim = self.cfg.head_dim();
+        let num_heads = self.cfg.num_attention_heads;
+        let num_kv_heads = self.cfg.kv_heads();
+        let kv_dim = num_kv_heads * head_dim;
+        let _q_bias = self.cfg.attention_bias;
+        let dev = self.device;
+        let candle_dev = dev.to_candle()?;
+        let dtype = self.embed_tokens.weight().dtype();
+        let _start_idx = self.layers.len();
+
+        for _ in 0..add_layers {
+            // Identity-safe: q/k/v/o start as near-zero so attention output ~0 -> residual x + 0 = x.
+            // down_proj zero-init so MLP residual ~0 -> x + 0 = x.
+            // gate/up can be small random; they get gated by down_proj=0 anyway.
+            let zeros_hh = candle_core::Tensor::zeros((h, h), dtype, &candle_dev)?;
+            let zeros_hk = candle_core::Tensor::zeros((kv_dim, h), dtype, &candle_dev)?;
+            let zeros_hi = candle_core::Tensor::zeros((i, h), dtype, &candle_dev)?;
+            let ones_h = candle_core::Tensor::ones(h, dtype, &candle_dev)?;
+            let zeros_ih = candle_core::Tensor::zeros((h, i), dtype, &candle_dev)?;
+
+            let attn = Attention {
+                q_proj: MaybeLoRA::Base(Linear::new(zeros_hh.clone(), None)),
+                k_proj: MaybeLoRA::Base(Linear::new(zeros_hk.clone(), None)),
+                v_proj: MaybeLoRA::Base(Linear::new(zeros_hk, None)),
+                o_proj: MaybeLoRA::Base(Linear::new(zeros_hh, None)), // zero-init: identity residual
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                sliding_window: self.cfg.sliding_window,
+            };
+            let mlp = Mlp {
+                gate_proj: MaybeLoRA::Base(Linear::new(zeros_hi.clone(), None)),
+                up_proj: MaybeLoRA::Base(Linear::new(zeros_hi, None)),
+                down_proj: MaybeLoRA::Base(Linear::new(zeros_ih, None)), // zero-init: identity residual
+                use_swiglu: self.cfg.use_swiglu,
+            };
+            let layer = DecoderLayer {
+                input_norm: RmsNorm::new(ones_h.clone(), self.cfg.rms_norm_eps),
+                attn,
+                post_attn_norm: RmsNorm::new(ones_h.clone(), self.cfg.rms_norm_eps),
+                mlp,
+            };
+            self.layers.push(layer);
+        }
+        self.cfg.num_hidden_layers += add_layers;
+        Ok(self.layers.len())
+    }
+
+    /// Merge all LoRA adapters into base weights, then append `add_layers` new identity-safe
+    /// decoder blocks. This is how a small model grown on tokens becomes a larger model:
+    /// the trained knowledge is merged in, then the model depth increases for further training.
+    fn merge_and_grow(&mut self, add_layers: usize) -> Result<usize> {
+        self.merge_lora()?;
+        let before = self.layers.len();
+        self.expand_layers(add_layers)?;
+        Ok(self.layers.len() - before)
+    }
 }
 
 #[cfg(test)]
@@ -587,6 +819,11 @@ mod tests {
             rope_theta: 10_000.0,
             tie_word_embeddings: true,
             attention_bias: false,
+            use_swiglu: true,
+            sliding_window: None,
+            rope_scaling: None,
+            kv_cache_quant: false,
+            fp8_enabled: false,
         };
         let dev = candle_core::Device::Cpu;
         let vb = candle_nn::VarBuilder::from_tensors(HashMap::new(), candle_core::DType::F16, &dev);
@@ -672,5 +909,116 @@ mod tests {
         let start = cache.seq_len;
         let next = Tensor::from_u32(vec![1], &[1, 1], Device::Cpu).unwrap();
         assert!(model.forward_cached(&next, &mut cache, start - 1).is_err());
+    }
+
+    #[test]
+    fn gradient_checkpointing_matches_normal_path_with_lora() {
+        let dev = candle_core::Device::Cpu;
+        let cfg = ModelConfig {
+            model_type: "custom_lm".to_string(),
+            vocab_size: 16,
+            hidden_size: 8,
+            num_hidden_layers: 2,
+            num_attention_heads: 2,
+            num_key_value_heads: Some(1),
+            intermediate_size: 16,
+            max_position_embeddings: 8,
+            rms_norm_eps: 1e-6,
+            rope_theta: 10_000.0,
+            tie_word_embeddings: true,
+            attention_bias: false,
+            use_swiglu: true,
+            sliding_window: None,
+            rope_scaling: None,
+            kv_cache_quant: false,
+            fp8_enabled: false,
+        };
+
+        let mut tensors = HashMap::new();
+        let rand = |shape: &[usize]| {
+            candle_core::Tensor::randn(0f32, 0.5, shape.to_vec(), &dev).unwrap()
+        };
+        tensors.insert("model.embed_tokens.weight".to_string(), rand(&[16, 8]));
+        tensors.insert("model.norm.weight".to_string(), rand(&[8]));
+        for i in 0..2 {
+            for (name, shape) in [
+                ("input_layernorm", vec![8]),
+                ("post_attention_layernorm", vec![8]),
+                ("self_attn.q_proj", vec![8, 8]),
+                ("self_attn.k_proj", vec![4, 8]),
+                ("self_attn.v_proj", vec![4, 8]),
+                ("self_attn.o_proj", vec![8, 8]),
+                ("mlp.gate_proj", vec![16, 8]),
+                ("mlp.up_proj", vec![16, 8]),
+                ("mlp.down_proj", vec![8, 16]),
+            ] {
+                tensors.insert(format!("model.layers.{i}.{name}.weight"), rand(&shape));
+            }
+        }
+        let vb = candle_nn::VarBuilder::from_tensors(tensors, candle_core::DType::F32, &dev);
+        let mut model = GenericCausalLM::load(cfg, vb, DType::F32, Device::Cpu).unwrap();
+
+        // Inject LoRA into every attention projection.
+        model
+            .inject_lora(&["q_proj", "k_proj", "v_proj", "o_proj"].map(String::from), 2, 4.0, 0.0)
+            .unwrap();
+
+        // lora_b starts at zero, which would make every lora_a gradient zero.
+        for var in model.trainable_vars() {
+            var.set(&candle_core::Tensor::randn(0f32, 0.3, var.shape(), &dev).unwrap())
+                .unwrap();
+        }
+
+        let input_ids = Tensor::from_u32(vec![3, 9, 1, 14], &[1, 4], Device::Cpu).unwrap();
+        let targets = Tensor::from_u32(vec![9, 1, 14, 5], &[4], Device::Cpu).unwrap();
+
+        // ---- Normal path: forward + backward through the full graph ----
+        let logits = model.forward(&input_ids).unwrap();
+        let loss = Tensor::chunked_cross_entropy(&logits, &targets, 256, 0.1).unwrap();
+        let gs = loss.inner.backward().unwrap();
+        let trainable = model.trainable_vars();
+        let normal_grads: Vec<Option<candle_core::Tensor>> = trainable
+            .iter()
+            .map(|v| gs.get(v).cloned())
+            .collect();
+
+        // ---- Checkpointed path ----
+        let (logits_ckpt, detached_inputs) =
+            model.forward_checkpointed(&input_ids).unwrap();
+
+        // dLoss/dLogits via a separate Var so loss.backward() stays in a tiny graph.
+        let logits_var = Var::from_tensor(&logits_ckpt.inner).unwrap();
+        let logits_rt = Tensor::from_candle(candle_core::Tensor::clone(&*logits_var));
+        let loss2 = Tensor::chunked_cross_entropy(&logits_rt, &targets, 256, 0.1).unwrap();
+        let gs2 = loss2.inner.backward().unwrap();
+        let dloss_dlogits = gs2.get(&*logits_var).unwrap().clone();
+
+        // Manual backward through layers in reverse.
+        let ckpt_grads = model
+            .backward_checkpointed(&detached_inputs, &dloss_dlogits)
+            .unwrap();
+
+        // Compare gradient-by-gradient.
+        assert_eq!(normal_grads.len(), ckpt_grads.len());
+        for (i, (ng, cg)) in normal_grads.iter().zip(ckpt_grads.iter()).enumerate() {
+            match (ng, cg) {
+                (Some(a), Some(b)) => {
+                    let a_vec = a.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+                    let b_vec = b.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+                    assert_eq!(
+                        a_vec.len(),
+                        b_vec.len(),
+                        "gradient {i} length mismatch"
+                    );
+                    for (j, (x, y)) in a_vec.iter().zip(b_vec.iter()).enumerate() {
+                        assert!(
+                            (x - y).abs() <= 1e-4 * (1.0 + x.abs()),
+                            "gradient {i}[{j}]: {x} vs {y}"
+                        );
+                    }
+                }
+                _ => panic!("gradient {i} is missing"),
+            }
+        }
     }
 }

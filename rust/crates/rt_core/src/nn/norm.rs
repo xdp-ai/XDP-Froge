@@ -10,6 +10,10 @@ pub struct RmsNorm {
 }
 
 impl RmsNorm {
+    pub fn new(weight: candle_core::Tensor, eps: f64) -> Self {
+        Self { weight, eps }
+    }
+
     pub fn load(size: usize, eps: f64, vb: candle_nn::VarBuilder) -> Result<Self> {
         let weight = vb.get_with_hints(size, "weight", candle_nn::Init::Const(1.0))?;
         Ok(Self { weight, eps })

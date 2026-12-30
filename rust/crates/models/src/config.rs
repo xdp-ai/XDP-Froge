@@ -25,6 +25,21 @@ pub struct ModelConfig {
     pub tie_word_embeddings: bool,
     #[serde(default)]
     pub attention_bias: bool,
+    /// Use SwiGLU instead of GELU in MLP (LLaMA-style, stronger capacity).
+    #[serde(default = "default_true")]
+    pub use_swiglu: bool,
+    /// Sliding window attention size (None = full attention). Reduces VRAM for long contexts.
+    #[serde(default)]
+    pub sliding_window: Option<usize>,
+    /// RoPE scaling method: "ntk", "linear", or an object like {"type": "linear", "factor": 8.0}.
+    #[serde(default)]
+    pub rope_scaling: Option<serde_json::Value>,
+    /// Quantize KV cache to int8 to reduce inference VRAM.
+    #[serde(default = "default_false")]
+    pub kv_cache_quant: bool,
+    /// Enable fp8 mixed precision (Hopper/Ada GPUs).
+    #[serde(default = "default_false")]
+    pub fp8_enabled: bool,
 }
 
 fn default_model_type() -> String {
@@ -41,6 +56,9 @@ fn default_rope_theta() -> f64 {
 }
 fn default_true() -> bool {
     true
+}
+fn default_false() -> bool {
+    false
 }
 
 impl ModelConfig {
@@ -81,6 +99,11 @@ impl ModelConfig {
             rope_theta: 10_000.0,
             tie_word_embeddings: true,
             attention_bias: false,
+            use_swiglu: true,
+            sliding_window: None,
+            rope_scaling: None,
+            kv_cache_quant: false,
+            fp8_enabled: false,
         }
     }
 }

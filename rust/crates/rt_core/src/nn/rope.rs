@@ -16,6 +16,7 @@ impl RotaryEmbedding {
         theta: f64,
         _dtype: DType,
         device: Device,
+        rope_scaling: Option<&str>,
     ) -> Result<Self> {
         if head_dim == 0 || head_dim % 2 != 0 {
             return Err(RtError::InvalidArg(format!(
@@ -23,9 +24,32 @@ impl RotaryEmbedding {
             )));
         }
         let dev = device.to_candle()?;
+
+        // NTK RoPE scaling: extend context by rescaling theta.
+        // theta_new = theta * (scale_factor ^ (dim / (dim - 2)))
+        let mut effective_theta = theta;
+        if let Some(method) = rope_scaling {
+            if method.eq_ignore_ascii_case("ntk") && max_seq_len > 2048 {
+                let scale_factor = max_seq_len as f64 / 2048.0;
+                let dim_exp = head_dim as f64 / (head_dim as f64 - 2.0);
+                effective_theta = theta * scale_factor.powf(dim_exp);
+                println!(
+                    "[NTK-RoPE] scaling theta {} -> {} (scale_factor={:.2}, max_seq={})",
+                    theta, effective_theta, scale_factor, max_seq_len
+                );
+            } else if method.eq_ignore_ascii_case("linear") && max_seq_len > 2048 {
+                let scale_factor = max_seq_len as f64 / 2048.0;
+                effective_theta = theta * scale_factor;
+                println!(
+                    "[NTK-RoPE] linear scaling theta {} -> {} (scale_factor={:.2})",
+                    theta, effective_theta, scale_factor
+                );
+            }
+        }
+
         let inv_freq: Vec<f32> = (0..head_dim)
             .step_by(2)
-            .map(|i| 1f32 / (theta.powf(i as f64 / head_dim as f64) as f32))
+            .map(|i| 1f32 / (effective_theta.powf(i as f64 / head_dim as f64) as f32))
             .collect();
         let inv_len = inv_freq.len();
         let inv_freq = candle_core::Tensor::from_vec(inv_freq, (1, inv_len), &dev)?
@@ -98,12 +122,12 @@ mod tests {
 
     #[test]
     fn rope_rejects_odd_head_dim() {
-        assert!(RotaryEmbedding::new(7, 16, 10_000.0, DType::F32, Device::Cpu).is_err());
+        assert!(RotaryEmbedding::new(7, 16, 10_000.0, DType::F32, Device::Cpu, None).is_err());
     }
 
     #[test]
     fn rope_preserves_dtype_and_rejects_bad_dims() {
-        let rope = RotaryEmbedding::new(4, 8, 10_000.0, DType::F16, Device::Cpu).unwrap();
+        let rope = RotaryEmbedding::new(4, 8, 10_000.0, DType::F16, Device::Cpu, None).unwrap();
         let x = candle_core::Tensor::ones((1, 2, 4, 4), candle_core::DType::F16, &candle_core::Device::Cpu).unwrap();
         let y = rope.apply(&x).unwrap();
         assert_eq!(y.dtype(), candle_core::DType::F16);

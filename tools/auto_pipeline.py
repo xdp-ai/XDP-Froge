@@ -78,7 +78,12 @@ def ensure_binaries() -> None:
     if script.exists():
         subprocess.run(["bash", str(script)], check=False, cwd=str(ROOT),
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    still = [b for b in needed if not (BIN / b).exists()]
+    still = []
+    for b in missing:
+        try:
+            binary_path(b)
+        except SystemExit:
+            still.append(b)
     if still:
         log(f"WARNING: binaries still missing: {still}")
 

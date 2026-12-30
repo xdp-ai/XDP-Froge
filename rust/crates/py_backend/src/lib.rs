@@ -5,6 +5,7 @@ use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use rt_core::optim::{AdamW, AdaptiveScheduler, CosineScheduler, GradScaler};
 use rt_core::{DType, Device, RtError, Tensor};
+use candle_core::Var;
 use std::path::Path;
 use xdp_logging::{error, println, warn};
 
@@ -447,15 +448,25 @@ impl PyModel {
         )
     }
 
-    #[pyo3(signature = (targets, r=8, alpha=16.0))]
-    fn inject_lora(&mut self, targets: Vec<String>, r: usize, alpha: f64) -> PyResult<usize> {
+    #[pyo3(signature = (targets, r=8, alpha=16.0, dropout=0.0))]
+    fn inject_lora(&mut self, targets: Vec<String>, r: usize, alpha: f64, dropout: f64) -> PyResult<usize> {
         self.inner
-            .inject_lora(&targets, r, alpha)
+            .inject_lora(&targets, r, alpha, dropout)
             .map_err(to_py_err)
     }
 
     fn merge_lora(&mut self) -> PyResult<()> {
         self.inner.merge_lora().map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (add_layers=1))]
+    fn expand_layers(&mut self, add_layers: usize) -> PyResult<usize> {
+        self.inner.expand_layers(add_layers).map_err(to_py_err)
+    }
+
+    #[pyo3(signature = (add_layers=1))]
+    fn merge_and_grow(&mut self, add_layers: usize) -> PyResult<usize> {
+        self.inner.merge_and_grow(add_layers).map_err(to_py_err)
     }
 
     fn save_safetensors(&self, path: &str) -> PyResult<()> {
@@ -887,7 +898,7 @@ fn evaluate_validation_loss(
         let input = Tensor::from_u32(input_ids, &[1, seq_len], device).map_err(to_py_err)?;
         let targets = Tensor::from_u32(targets, &[seq_len], device).map_err(to_py_err)?;
         let logits = model.forward(&input).map_err(to_py_err)?;
-        let loss = Tensor::chunked_cross_entropy(&logits, &targets, 256).map_err(to_py_err)?;
+        let loss = Tensor::chunked_cross_entropy(&logits, &targets, 256, 0.0).map_err(to_py_err)?;
         loss_sum += loss.item_f32().map_err(to_py_err)? as f64;
     }
     Ok(loss_sum / val_count as f64)
@@ -946,11 +957,22 @@ fn validate_checkpoint(
     weight_decay=0.01,
     lora_r=8,
     lora_alpha=16.0,
+    lora_dropout=0.0,
     lora_targets=None,
     save_every=50,
     log_every=1,
     target_tokens_per_step=4096,
-    val_data_path=None
+    val_data_path=None,
+    gradient_checkpointing=false,
+    flash_attention=false,
+    gradient_clip=None,
+    label_smoothing=0.0,
+    swa=false,
+    fp8=false,
+    world_size=1,
+    kv_cache_quant=false,
+    qlora=false,
+    curriculum=false
 ))]
 #[allow(clippy::too_many_arguments)]
 fn train_rust(
@@ -965,11 +987,22 @@ fn train_rust(
     weight_decay: f64,
     lora_r: usize,
     lora_alpha: f64,
+    lora_dropout: f64,
     lora_targets: Option<Vec<String>>,
     save_every: usize,
     log_every: usize,
     target_tokens_per_step: usize,
     val_data_path: Option<String>,
+    gradient_checkpointing: bool,
+    flash_attention: bool,
+    gradient_clip: Option<f64>,
+    label_smoothing: f64,
+    swa: bool,
+    fp8: bool,
+    world_size: usize,
+    kv_cache_quant: bool,
+    qlora: bool,
+    curriculum: bool,
 ) -> PyResult<String> {
     use std::io::Write;
     use std::time::Instant;
@@ -977,6 +1010,32 @@ fn train_rust(
     let plan = rt_core::AutoPlan::compute(seq_len, target_tokens_per_step);
     let dtype = DType::parse(&plan.dtype).map_err(to_py_err)?;
     let device = plan.primary_device();
+
+    // These options are accepted by the API but have no implementation yet.
+    for (requested, name) in [
+        (flash_attention, "flash_attention"),
+        (swa, "swa"),
+        (fp8, "fp8"),
+        (kv_cache_quant, "kv_cache_quant"),
+        (qlora, "qlora"),
+        (curriculum, "curriculum"),
+    ] {
+        if requested {
+            warn!("{name} is not implemented yet and will be ignored");
+        }
+    }
+    if world_size > 1 {
+        warn!("world_size={world_size}, but training runs on a single device");
+    }
+    if !(0.0..1.0).contains(&lora_dropout) {
+        return Err(PyRuntimeError::new_err("lora_dropout must be in [0, 1)"));
+    }
+    // The recomputed pass would draw a different mask and give wrong gradients.
+    if gradient_checkpointing && lora_dropout > 0.0 {
+        return Err(PyRuntimeError::new_err(
+            "lora_dropout cannot be combined with gradient_checkpointing yet",
+        ));
+    }
 
     let mut shard =
         rt_core::PackedShard::from_bin(Path::new(data_path), seq_len).map_err(to_py_err)?;
@@ -1021,7 +1080,7 @@ fn train_rust(
         ]
     });
     model
-        .inject_lora(&targets, lora_r, lora_alpha)
+        .inject_lora(&targets, lora_r, lora_alpha, lora_dropout)
         .map_err(to_py_err)?;
 
     let vars = model.trainable_vars();
@@ -1128,7 +1187,7 @@ fn train_rust(
                                 out.join(format!(".resume-adapter-{}.safetensors", std::process::id()));
                             model
                                 .save_lora_safetensors(&recovery_adapter)
-                                .map_err(to_py_err)?;
+                                .map_err(|e| to_py_err(e))?;
                             let best_loss = model
                                 .load_lora_safetensors(&best_adapter)
                                 .map_err(to_py_err)
@@ -1214,34 +1273,93 @@ fn train_rust(
             let x = Tensor::from_u32(x_ids, &[1, seq_len], device).map_err(to_py_err)?;
             let y = Tensor::from_u32(y_ids, &[seq_len], device).map_err(to_py_err)?;
 
-            let logits = model.forward(&x).map_err(to_py_err)?;
-            let loss = Tensor::chunked_cross_entropy(&logits, &y, 256).map_err(to_py_err)?;
-            let micro_loss = loss.item_f32().map_err(to_py_err)?;
-            if !micro_loss.is_finite() {
-                error!(
-                    "[STOP] Non-finite loss ({micro_loss}) detected at step {}/{} (micro {})! Stopping immediately to protect weights.",
-                    step + 1,
-                    total_steps,
-                    micro + 1
-                );
-                return Err(PyRuntimeError::new_err(format!(
-                    "training stopped: non-finite loss ({micro_loss}) at step {}",
-                    step + 1
-                )));
-            }
-            loss_sum += micro_loss;
+            if gradient_checkpointing {
+                let (logits, detached_inputs) =
+                    model.forward_checkpointed(&x).map_err(to_py_err)?;
+                let loss = Tensor::chunked_cross_entropy(&logits, &y, 256, label_smoothing)
+                    .map_err(to_py_err)?;
+                let micro_loss = loss.item_f32().map_err(to_py_err)?;
+                if !micro_loss.is_finite() {
+                    error!(
+                        "[STOP] Non-finite loss ({micro_loss}) detected at step {}/{} (micro {})! Stopping immediately to protect weights.",
+                        step + 1,
+                        total_steps,
+                        micro + 1
+                    );
+                    return Err(PyRuntimeError::new_err(format!(
+                        "training stopped: non-finite loss ({micro_loss}) at step {}",
+                        step + 1
+                    )));
+                }
+                loss_sum += micro_loss;
 
-            let scaled = loss
-                .inner
-                .affine(scaler.scale * inv_accum, 0.0)
-                .map_err(|e| to_py_err(e.into()))?;
-            let grads = scaled.backward().map_err(|e| to_py_err(e.into()))?;
-            for (i, var) in trainable_refs.iter().enumerate() {
-                if let Some(g) = grads.get(var) {
-                    acc_grads[i] = Some(match acc_grads[i].take() {
-                        Some(prev) => prev.add(g).map_err(|e| to_py_err(e.into()))?,
-                        None => g.clone(),
-                    });
+                // Compute dLoss/dLogits via a separate Var so loss.backward() doesn't
+                // propagate through the detached layer graph.
+                let logits_var =
+                    Var::from_tensor(&logits.inner).map_err(|e| to_py_err(e.into()))?;
+                let logits_rt =
+                    Tensor::from_candle(candle_core::Tensor::clone(&*logits_var));
+                let loss2 = Tensor::chunked_cross_entropy(&logits_rt, &y, 256, label_smoothing)
+                    .map_err(to_py_err)?;
+                let gs = loss2.inner.backward().map_err(|e| to_py_err(e.into()))?;
+                let dloss_dlogits = gs
+                    .get(&*logits_var)
+                    .ok_or_else(|| {
+                        PyRuntimeError::new_err("missing logits gradient in GradStore")
+                    })?
+                    .clone();
+
+                // Same loss scaling as the non-checkpointed path.
+                let dloss_dlogits = dloss_dlogits
+                    .affine(scaler.scale * inv_accum, 0.0)
+                    .map_err(|e| to_py_err(e.into()))?;
+
+                // Manual backward through layers in reverse.
+                let param_grads = model
+                    .backward_checkpointed(&detached_inputs, &dloss_dlogits)
+                    .map_err(to_py_err)?;
+                for (i, g) in param_grads.iter().enumerate() {
+                    if let Some(grad) = g {
+                        acc_grads[i] = Some(match acc_grads[i].take() {
+                            Some(prev) => prev
+                                .broadcast_add(grad)
+                                .map_err(|e| to_py_err(e.into()))?,
+                            None => grad.clone(),
+                        });
+                    }
+                }
+            } else {
+                let _training = rt_core::nn::lora::TrainingMode::new();
+                let logits = model.forward(&x).map_err(to_py_err)?;
+                let loss = Tensor::chunked_cross_entropy(&logits, &y, 256, label_smoothing)
+                    .map_err(to_py_err)?;
+                let micro_loss = loss.item_f32().map_err(to_py_err)?;
+                if !micro_loss.is_finite() {
+                    error!(
+                        "[STOP] Non-finite loss ({micro_loss}) detected at step {}/{} (micro {})! Stopping immediately to protect weights.",
+                        step + 1,
+                        total_steps,
+                        micro + 1
+                    );
+                    return Err(PyRuntimeError::new_err(format!(
+                        "training stopped: non-finite loss ({micro_loss}) at step {}",
+                        step + 1
+                    )));
+                }
+                loss_sum += micro_loss;
+
+                let scaled = loss
+                    .inner
+                    .affine(scaler.scale * inv_accum, 0.0)
+                    .map_err(|e| to_py_err(e.into()))?;
+                let grads = scaled.backward().map_err(|e| to_py_err(e.into()))?;
+                for (i, var) in trainable_refs.iter().enumerate() {
+                    if let Some(g) = grads.get(var) {
+                        acc_grads[i] = Some(match acc_grads[i].take() {
+                            Some(prev) => prev.add(g).map_err(|e| to_py_err(e.into()))?,
+                            None => g.clone(),
+                        });
+                    }
                 }
             }
         }
@@ -1249,6 +1367,30 @@ fn train_rust(
         let loss_val = loss_sum / (eff_accum as f32);
         let (next_lr, ema_loss, lr_action) = sched.observe(step, loss_val as f64);
         let ema_ppl = ema_loss.min(20.0).exp();
+
+        // Gradient clipping by global norm (prevents exploding gradients).
+        if let Some(max_norm) = gradient_clip {
+            let mut sum_sq = 0.0f64;
+            for g in acc_grads.iter().flatten() {
+                let part = g
+                    .to_dtype(candle_core::DType::F32)
+                    .and_then(|g| g.sqr())
+                    .and_then(|g| g.sum_all())
+                    .and_then(|g| g.to_scalar::<f32>())
+                    .map_err(|e| to_py_err(e.into()))?;
+                sum_sq += f64::from(part);
+            }
+            // Gradients are still multiplied by the loss scale; unscale the norm.
+            let total_norm = sum_sq.sqrt() * scaler.inv_scale();
+            let max_norm = max_norm as f64;
+            if total_norm > max_norm {
+                let scale = max_norm / (total_norm + 1e-6);
+                for g in acc_grads.iter_mut().flatten() {
+                    *g = g.affine(scale, 0.0).map_err(|e| to_py_err(e.into()))?;
+                }
+            }
+        }
+
         if lr_action == "plateau_decay" || lr_action == "spike_damp" {
             println!(
                 "[AdaptiveLR] step={} action={} | ema_loss={:.4} (ema_ppl={:.2}) | lr: {:.2e} -> {:.2e}",
@@ -1476,6 +1618,11 @@ mod tests {
             rope_theta: 10_000.0,
             tie_word_embeddings: true,
             attention_bias: false,
+            use_swiglu: true,
+            sliding_window: None,
+            rope_scaling: None,
+            kv_cache_quant: false,
+            fp8_enabled: false,
         };
         let device = candle_core::Device::Cpu;
         let mut tensors = HashMap::new();
@@ -1541,7 +1688,7 @@ mod tests {
     fn grpo_update_trains_only_the_lora_parameters() {
         let (mut inner, model_dir) = tiny_model();
         inner
-            .inject_lora(&["q_proj".to_string()], 2, 2.0)
+            .inject_lora(&["q_proj".to_string()], 2, 2.0, 0.0)
             .unwrap();
         let optimizer = AdamW::new(inner.trainable_vars(), 1e-3, 0.9, 0.999, 1e-8, 0.0)
             .unwrap();
@@ -1569,7 +1716,7 @@ mod tests {
     fn checkpoints_atomically_include_adapter_optimizer_and_trainer_state() {
         let (mut inner, model_dir) = tiny_model();
         inner
-            .inject_lora(&["q_proj".to_string()], 2, 2.0)
+            .inject_lora(&["q_proj".to_string()], 2, 2.0, 0.0)
             .unwrap();
         let optimizer = AdamW::new(inner.trainable_vars(), 1e-3, 0.9, 0.999, 1e-8, 0.0)
             .unwrap();

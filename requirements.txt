@@ -2,6 +2,9 @@
 # Rust does the training, filtering, tokenizing and freezing. Python only does the work that
 # needs these libraries. Install only the groups you use.
 
+# --- build (maturin builds the Rust/PyO3 backend)
+maturin>=1.0
+
 # --- data and conversion (to_text.py, fetch_dataset.py, prepare_data.py)
 datasets>=2.19
 Pillow>=10.0

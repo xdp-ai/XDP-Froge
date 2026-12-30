@@ -1,8 +1,51 @@
-"""Unified CLI for MyModel: `python -m mymodel {doctor,train,merge}`."""
+"""Unified CLI for MyModel: `python -m mymodel {doctor,train,merge,report}`."""
 
 import argparse
+import os
 import shutil
 from pathlib import Path
+
+
+def _cloud_gpu_hint() -> bool:
+    """Return True when running on a known cloud GPU platform."""
+    if os.environ.get("COLAB_GPU") == "1":
+        return True
+    if os.environ.get("KAGGLE_KERNEL_RUN_TYPE"):
+        return True
+    if os.environ.get("LIGHTNING_STUDIO"):
+        return True
+    return False
+
+
+def _smoke_test() -> int:
+    """Move a tensor to the best available device and run a matmul.
+
+    Returns 0 on success, non-zero on failure.
+    """
+    try:
+        import torch
+    except Exception as exc:
+        print(f"[smoke] torch not available: {exc}")
+        return 1
+
+    use_cuda = _cloud_gpu_hint() and torch.cuda.is_available()
+    device = "cuda:0" if use_cuda else "cpu"
+    dtype = torch.float16 if use_cuda else torch.float32
+
+    try:
+        a = torch.randn(512, 512, device=device, dtype=dtype)
+        b = torch.randn(512, 512, device=device, dtype=dtype)
+        c = a @ b
+        if not torch.isfinite(c).all():
+            print(f"[smoke] FAIL: non-finite values in matmul result on {device}")
+            return 1
+        print(f"[smoke] OK: matmul 512x512 @ 512x512 on {device} ({dtype}), finite={bool(torch.isfinite(c).all())}")
+        if use_cuda:
+            print(f"[smoke] GPU: {torch.cuda.get_device_name(0)} | allocated={torch.cuda.memory_allocated(0) // 1024 // 1024} MB")
+        return 0
+    except Exception as exc:
+        print(f"[smoke] FAIL: matmul on {device} raised {exc}")
+        return 1
 
 
 def cmd_doctor(_args):
@@ -11,11 +54,17 @@ def cmd_doctor(_args):
     gpus = detect_gpus()
     plan = auto_plan(seq_len=512)
     print("=== MyModel Doctor ===")
-    print("GPUs detected:", len(gpus))
+    print(f"GPUs detected: {len(gpus)}")
     for g in gpus:
         print(f"  - cuda:{g['index']} | {g['name']} | {g['free_vram_mb']}/{g['total_vram_mb']} MB | SM {g['compute_cap']}")
-    print("AutoPlan:", plan)
-    print("Supported architectures:", supported_model_types())
+    print(f"AutoPlan: {plan}")
+    print(f"Supported architectures: {supported_model_types()}")
+    if not gpus:
+        print("Hint: No GPU detected. Training will run on CPU (smoke tests only).")
+    if getattr(_args, "smoke", False):
+        code = _smoke_test()
+        print(f"[smoke] exit code: {code}")
+        raise SystemExit(code)
 
 
 def cmd_train(args):
@@ -23,7 +72,8 @@ def cmd_train(args):
 
     reports.info(
         "train",
-        f"Starting training: model={args.model} data={args.data} out={args.out} steps={args.steps or 'auto'} seq_len={args.seq_len}",
+        f"Starting training: model={args.model} data={args.data} out={args.out} "
+        f"steps={args.steps or 'auto'} seq_len={args.seq_len} lora_r={args.lora_r}",
     )
     try:
         tele = train(
@@ -35,9 +85,12 @@ def cmd_train(args):
             lr=args.lr,
             lora_r=args.lora_r,
             lora_alpha=args.lora_alpha,
+            lora_dropout=args.lora_dropout,
             save_every=args.save_every,
             val_data_path=args.val_data,
             grpo_data_path=args.grpo_data,
+            gradient_checkpointing=args.gradient_checkpointing,
+            flash_attention=args.flash_attention,
         )
         reports.info("train", f"Training completed. Telemetry: {tele}")
     except KeyboardInterrupt:
@@ -87,6 +140,14 @@ def cmd_merge(args):
         loaded = model.load_lora_safetensors(args.adapter)
         reports.info("merge", f"Loaded {loaded} LoRA layers from {args.adapter}")
         model.merge_lora()
+        if args.grow_layers and args.grow_layers > 0:
+            grown = model.merge_and_grow(args.grow_layers)
+            reports.info(
+                "merge",
+                f"Merged LoRA and grew model by {args.grow_layers} layer(s); total layers now {grown}",
+            )
+        else:
+            model.merge_lora()
         model.save_safetensors(str(out / "model.safetensors"))
 
         for fname in ("config.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json"):
@@ -101,11 +162,12 @@ def cmd_merge(args):
         reports.generate_summary()
 
 
-def main():
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="mymodel", description="MyModel CLI (Rust backend + Python frontend)")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_doc = sub.add_parser("doctor", help="Inspect GPUs, AutoPlan, and backend status")
+    p_doc.add_argument("--smoke", action="store_true", help="Run a tensor matmul smoke test on CPU (local) or GPU (cloud)")
     p_doc.set_defaults(func=cmd_doctor)
 
     p_train = sub.add_parser("train", help="Run automated pure-Rust training (with Auto-Resume & NaN guard)")
@@ -119,7 +181,11 @@ def main():
     p_train.add_argument("--lr", type=float, default=1e-4)
     p_train.add_argument("--lora-r", type=int, default=8)
     p_train.add_argument("--lora-alpha", type=float, default=16.0)
+    p_train.add_argument("--lora-dropout", type=float, default=0.0, help="Dropout applied to LoRA delta during training")
     p_train.add_argument("--save-every", type=int, default=100)
+    p_train.add_argument("--gradient-checkpointing", action="store_true", help="Trade compute for activation memory")
+    p_train.add_argument("--flash-attention", action="store_true", help="Enable flash attention on Ampere+ GPUs")
+    p_train.add_argument("--no-auto-hw", action="store_true", help="Disable automatic hardware-aware seq_len/lora_r")
     p_train.set_defaults(func=cmd_train)
 
     p_grpo = sub.add_parser("train-grpo", help="Run sampled GRPO updates on a trained adapter")
@@ -138,10 +204,20 @@ def main():
     p_merge.add_argument("--lora-r", type=int, default=8)
     p_merge.add_argument("--lora-alpha", type=float, default=16.0)
     p_merge.add_argument("--targets", default="q_proj,k_proj,v_proj,o_proj")
+    p_merge.add_argument("--grow-layers", type=int, default=0, help="After merging, add N new identity-safe decoder layers to grow the model")
     p_merge.set_defaults(func=cmd_merge)
 
     p_rep = sub.add_parser("report", help="Generate and print XDP-REPORT summary")
     p_rep.set_defaults(func=cmd_report)
 
+    return parser
+
+
+def main() -> None:
+    parser = build_parser()
     args = parser.parse_args()
     args.func(args)
+
+
+if __name__ == "__main__":
+    main()

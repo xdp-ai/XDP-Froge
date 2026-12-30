@@ -1,0 +1,8 @@
+{"sample": "الذكاء الاصطناعي يمثل مستقبل التكنولوجيا الحديثة.", "num_tokens": 19, "round_trip_ok": true}
+{"sample": "The quick brown fox jumps over the lazy dog.", "num_tokens": 10, "round_trip_ok": true}
+{"sample": "def fibonacci(n):\n    if n <= 1:\n        return n\n    return fibonacci(n-1) + fibonacci(n-2)", "num_tokens": 28, "round_trip_ok": true}
+{"sample": "1234567890 3.14159 2.71828 -42", "num_tokens": 16, "round_trip_ok": true}
+{"sample": "<|begin_of_text|>You are Dolphin, created by Eric Hartford.<|end_of_text|>", "num_tokens": 11, "round_trip_ok": true}
+{"sample": "اكتب دالة بايثون لـ print('Hello World') وتابع التنفيذ.", "num_tokens": 20, "round_trip_ok": true}
+{"sample": "Hello 🌍! Price: $99.99 © 2024 ® ™", "num_tokens": 18, "round_trip_ok": true}
+{"sample": "Line one\n\tLine two indented\nLine three   with spaces", "num_tokens": 14, "round_trip_ok": true}

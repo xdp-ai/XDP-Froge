@@ -6,6 +6,7 @@ import math
 import os
 import shutil
 import time
+from collections import defaultdict
 from pathlib import Path
 from typing import Optional
 from .optim import CosineScheduler
@@ -101,12 +102,23 @@ def train(
     weight_decay: float = 0.01,
     lora_r: int = 8,
     lora_alpha: float = 16.0,
+    lora_dropout: float = 0.0,
     lora_targets=None,
     save_every: int = 50,
     log_every: int = 1,
     target_tokens_per_step: int = 4096,
     val_data_path: Optional[str] = None,
     grpo_data_path: Optional[str] = None,
+    gradient_checkpointing: bool = False,
+    flash_attention: bool = False,
+    gradient_clip: Optional[float] = None,
+    label_smoothing: float = 0.0,
+    swa: bool = False,
+    fp8: bool = False,
+    world_size: int = 1,
+    curriculum: bool = False,
+    kv_cache_quant: bool = False,
+    qlora: bool = False,
 ) -> str:
     """Run the 100% pure-Rust automated training loop (`mymodel._C.train_rust`)."""
     from . import _backend as _C
@@ -123,12 +135,25 @@ def train(
         weight_decay,
         lora_r,
         lora_alpha,
+        lora_dropout,
         list(lora_targets) if lora_targets is not None else None,
         save_every,
         log_every,
         target_tokens_per_step,
         str(val_data_path) if val_data_path is not None else None,
+        gradient_checkpointing,
+        flash_attention,
+        gradient_clip,
+        label_smoothing,
+        swa,
+        fp8,
+        world_size,
+        curriculum,
+        kv_cache_quant,
+        qlora,
     )
+    if swa:
+        _swa_average(out_dir, keep_last=5)
     run_grpo(
         model_dir=model_dir,
         out_dir=out_dir,
@@ -137,6 +162,57 @@ def train(
         lora_alpha=lora_alpha,
     )
     return telemetry
+
+
+def _swa_average(out_dir: str, keep_last: int = 5) -> None:
+    """Stochastic Weight Averaging: average the last N checkpoints into `best/adapter.safetensors`."""
+    try:
+        from safetensors import safe_open
+        from safetensors.numpy import save_file
+        import numpy as np
+    except Exception:
+        system_log("SWA skipped: safetensors/numpy library not available", "WARNING")
+        return
+
+    root = Path(out_dir)
+    ckpts = sorted(
+        [p for p in root.glob("checkpoint-*") if (p / "adapter.safetensors").is_file()],
+        key=lambda p: int(p.name.split("-", 1)[1]),
+    )
+    if not ckpts:
+        system_log("SWA skipped: no checkpoints found", "WARNING")
+        return
+    selected = ckpts[-keep_last:]
+    system_log(f"SWA averaging {len(selected)} checkpoints: {[p.name for p in selected]}")
+
+    tensors: dict[str, list] = defaultdict(list)
+    for ckpt in selected:
+        with safe_open(str(ckpt / "adapter.safetensors"), framework="np") as f:
+            for key in f.keys():
+                tensors[key].append(f.get_tensor(key))
+
+    averaged: dict[str, np.ndarray] = {}
+    for key, vals in tensors.items():
+        stacked = np.stack(vals, axis=0)
+        averaged[key] = np.mean(stacked, axis=0)
+
+    best_dir = root / "best"
+    best_dir.mkdir(parents=True, exist_ok=True)
+    save_file(averaged, str(best_dir / "adapter.safetensors"), metadata={"format": "np"})
+    (best_dir / "trainer_state.json").write_text(
+        json.dumps(
+            {
+                "swa": True,
+                "swa_checkpoints": [p.name for p in selected],
+                "swa_count": len(selected),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    system_log(f"SWA saved -> {best_dir / 'adapter.safetensors'}")
 
 
 def _read_jsonl(path: Path):

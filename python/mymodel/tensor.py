@@ -4,7 +4,7 @@ from . import _backend as _C
 
 
 class Tensor:
-    def __init__(self, inner: _C.Tensor):
+    def __init__(self, inner):
         self._inner = inner
 
     @property
@@ -66,22 +66,32 @@ class Tensor:
 
 
 def zeros(shape, dtype: str = "f32", device: str = "cpu") -> Tensor:
+    if _C is None:
+        raise RuntimeError("Rust backend not available; Tensor ops require the compiled _backend module")
     return Tensor(_C.Tensor.zeros(list(shape), dtype, device))
 
 
 def ones(shape, dtype: str = "f32", device: str = "cpu") -> Tensor:
+    if _C is None:
+        raise RuntimeError("Rust backend not available; Tensor ops require the compiled _backend module")
     return Tensor(_C.Tensor.ones(list(shape), dtype, device))
 
 
 def randn(shape, mean: float = 0.0, std: float = 1.0, device: str = "cpu") -> Tensor:
+    if _C is None:
+        raise RuntimeError("Rust backend not available; Tensor ops require the compiled _backend module")
     return Tensor(_C.Tensor.randn(list(shape), mean, std, device))
 
 
 def tensor(data, shape, dtype: str = "f32", device: str = "cpu") -> Tensor:
+    if _C is None:
+        raise RuntimeError("Rust backend not available; Tensor ops require the compiled _backend module")
     if dtype == "u32":
         return Tensor(_C.Tensor.from_u32(list(data), list(shape), device))
     return Tensor(_C.Tensor.from_f32(list(data), list(shape), device))
 
 
 def cross_entropy(logits: Tensor, targets: Tensor) -> Tensor:
+    if _C is None:
+        raise RuntimeError("Rust backend not available; Tensor ops require the compiled _backend module")
     return Tensor(_C.Tensor.cross_entropy(logits._inner, targets._inner))

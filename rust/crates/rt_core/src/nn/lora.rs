@@ -3,6 +3,28 @@
 use super::{Linear, Module};
 use crate::{Result, Tensor};
 use candle_core::{DType, Var};
+use std::cell::Cell;
+
+thread_local! {
+    static TRAINING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Enables LoRA dropout on the current thread until dropped.
+pub struct TrainingMode;
+
+impl TrainingMode {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        TRAINING.with(|t| t.set(true));
+        Self
+    }
+}
+
+impl Drop for TrainingMode {
+    fn drop(&mut self) {
+        TRAINING.with(|t| t.set(false));
+    }
+}
 
 pub struct LoRALinear {
     pub base: Linear,
@@ -10,14 +32,21 @@ pub struct LoRALinear {
     pub lora_b: Var,
     pub scale: f64,
     pub r: usize,
+    pub dropout: f64,
 }
 
 impl LoRALinear {
     pub fn new(base: Linear, r: usize, alpha: f64) -> Result<Self> {
-        Self::new_with_mode(base, r, alpha, false)
+        Self::new_with_dropout(base, r, alpha, 0.0, false)
     }
 
-    pub fn new_with_mode(base: Linear, r: usize, alpha: f64, use_rslora: bool) -> Result<Self> {
+    pub fn new_with_dropout(
+        base: Linear,
+        r: usize,
+        alpha: f64,
+        dropout: f64,
+        use_rslora: bool,
+    ) -> Result<Self> {
         let (out_features, in_features) = base.weight.dims2()?;
         let dev = base.weight.device();
         let std = (1.0 / (in_features as f64).sqrt()) as f32;
@@ -42,6 +71,7 @@ impl LoRALinear {
             lora_b,
             scale,
             r,
+            dropout,
         })
     }
 
@@ -50,7 +80,11 @@ impl LoRALinear {
         if self.r == 0 || self.scale == 0.0 {
             return Ok(base_out);
         }
-        let x_f32 = x.to_dtype(DType::F32)?;
+        let mut x_f32 = x.to_dtype(DType::F32)?;
+        // Dropout acts on the LoRA branch input, and only inside a `TrainingMode` scope.
+        if self.dropout > 0.0 && TRAINING.with(Cell::get) {
+            x_f32 = candle_nn::ops::dropout(&x_f32, self.dropout as f32)?;
+        }
         let xa = x_f32.broadcast_matmul(&self.lora_a.as_tensor().t()?)?;
         let xab = xa.broadcast_matmul(&self.lora_b.as_tensor().t()?)?;
         let delta = (xab * self.scale)?.to_dtype(base_out.dtype())?;
@@ -107,5 +141,28 @@ mod tests {
 
         lora.merge().unwrap();
         assert_eq!(lora.base.weight.dtype(), DType::F16);
+    }
+
+    #[test]
+    fn dropout_applies_only_in_training_mode_and_keeps_gradients() {
+        let dev = candle_core::Device::Cpu;
+        let ones = |shape: (usize, usize)| {
+            candle_core::Tensor::ones(shape, DType::F32, &dev).unwrap()
+        };
+        let mut lora = LoRALinear::new(Linear::new(ones((4, 64)), None), 2, 2.0).unwrap();
+        lora.dropout = 0.5;
+        lora.lora_b.set(&ones((4, 2))).unwrap();
+        let x = ones((8, 64));
+        let run = || lora.forward_candle(&x).unwrap();
+        let values = |t: &candle_core::Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+
+        let eval = values(&run());
+        assert_eq!(eval, values(&run()));
+
+        let _training = TrainingMode::new();
+        let out = run();
+        assert_ne!(values(&out), eval);
+        let grads = out.sum_all().unwrap().backward().unwrap();
+        assert!(grads.get(&lora.lora_a).is_some());
     }
 }

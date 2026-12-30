@@ -102,12 +102,13 @@ def ensure_backend():
                 check=True,
             )
     except subprocess.CalledProcessError as exc:
-        reports.capture_exception(
+        reports.warn(
             "autobuild",
-            exc,
-            hint=f"Check `cargo`, `maturin`, and CUDA toolkit (`nvcc`) installation. Build output: {build_log}",
+            f"Rust backend build failed (exit {exc.returncode}); falling back to pure-Python mode. "
+            f"Torch-based tools (doctor --smoke, tokenizer tests, etc.) will still work. "
+            f"Build output: {build_log}",
         )
-        raise
+        return None
 
     # Copy the direct shared library into python/mymodel/_backend.so (links to system CUDA libs).
     so_src = root / "target" / "release" / "libmymodel_rs.so"
@@ -127,7 +128,11 @@ def ensure_backend():
 
     mod = _try_import()
     if mod is None:
-        raise RuntimeError("[XDP-SYSTEM] - Build finished but native module could not be imported.")
+        reports.warn(
+            "autobuild",
+            "Build finished but native module could not be imported; falling back to pure-Python mode.",
+        )
+        return None
 
     reports.info("autobuild", f"AUTO BUILD COMPLETE ({mode})")
     return mod
