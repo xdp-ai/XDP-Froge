@@ -2,6 +2,12 @@
 
 > **Forge open-source LLMs at Rust speed.**
 
+
+
+
+https://github.com/user-attachments/assets/b3dab8af-1715-4906-bc64-d9ef4325465d
+
+
 **XDP-Forge** (`mymodel`) is a lightweight LLM fine-tuning library with a **pure-Rust training engine** (`PyO3` + `candle-core`) and a **clean Python API**. It is designed to train and merge Llama-style causal language models efficiently on consumer and cloud GPUs (such as NVIDIA Tesla T4, 15 GB VRAM).
 
 ---
