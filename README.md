@@ -160,6 +160,7 @@ python scripts/eval_compare.py \
 Measured directly with `mm.train()` on `dphn/Dolphin3.0-Llama3.2-1B` (~1B params, `LlamaForCausalLM`) + `tatsu-lab/alpaca` (`f16`, `seq_len=512`, `lora_r=8`, `grad_accum=4`, `gradient_checkpointing=True`):
 
 ![Tesla T4 Training Telemetry](image/t4_benchmark.jpg)
+<img width="4160" height="7024" alt="xdp-ai-XDP-Froge-diagram (1)" src="https://github.com/user-attachments/assets/12a28835-4793-4430-93d6-b06b69b07db3" />
 
 | Metric | Start (Step 1) | Final (Step 50) |
 |--------|----------------|-----------------|
