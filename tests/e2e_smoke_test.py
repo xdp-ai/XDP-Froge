@@ -128,7 +128,7 @@ class E2eGradientCheckpointingTests(unittest.TestCase):
 
     def _train(self, gradient_checkpointing: bool):
         out_dir = self.root / ("run_ckpt" if gradient_checkpointing else "run_plain")
-        tele = self.mm.train(
+        tele = self.mm.trainer.train(
             str(self.model_dir),
             str(self.data_path),
             out_dir=str(out_dir),
