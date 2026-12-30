@@ -1608,7 +1608,7 @@ mod tests {
 
     fn tiny_model() -> (Box<dyn CausalLM>, std::path::PathBuf) {
         let cfg = ModelConfig {
-            model_type: "custom_lm".to_string(),
+            model_type: "llama".to_string(),
             vocab_size: 8,
             hidden_size: 4,
             num_hidden_layers: 1,
