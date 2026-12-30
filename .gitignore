@@ -26,6 +26,7 @@ __pycache__/
 /models/
 /runs/
 /reports/
+/logs/
 /build.log
 
 # IDE / OS

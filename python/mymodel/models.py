@@ -6,7 +6,7 @@ from .tensor import Tensor
 
 def supported_model_types():
     if _C is None:
-        return ["auto"]
+        return ["llama", "mistral", "qwen2"]
     return list(_C.supported_model_types())
 
 

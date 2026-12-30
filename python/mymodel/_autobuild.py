@@ -49,7 +49,9 @@ def ensure_backend():
 
     root = _find_project_root()
     py_backend = root / "rust" / "crates" / "py_backend"
-    wheel_dir = root / "target" / "wheels"
+    on_gdrive = str(root).startswith("/content/drive")
+    target_dir = Path(os.environ.get("CARGO_TARGET_DIR", "/tmp/xdp_target" if on_gdrive else str(root / "target")))
+    wheel_dir = Path("/tmp/xdp_wheels") if on_gdrive else target_dir / "wheels"
     has_cuda = shutil.which("nvcc") is not None
 
     mode = "CUDA, RUST" if has_cuda else "CPU, RUST"
@@ -71,8 +73,10 @@ def ensure_backend():
 
     env = os.environ.copy()
     env.setdefault("PYO3_USE_ABI3_FORWARD_COMPATIBILITY", "1")
-    env.setdefault("CARGO_BUILD_JOBS", "2")
+    env.setdefault("CARGO_BUILD_JOBS", str(os.cpu_count() or 2))
     env.setdefault("CARGO_PROFILE_RELEASE_LTO", "false")
+    if on_gdrive:
+        env.setdefault("CARGO_TARGET_DIR", str(target_dir))
 
     cmd = [
         sys.executable,
@@ -111,7 +115,7 @@ def ensure_backend():
         return None
 
     # Copy the direct shared library into python/mymodel/_backend.so (links to system CUDA libs).
-    so_src = root / "target" / "release" / "libmymodel_rs.so"
+    so_src = target_dir / "release" / "libmymodel_rs.so"
     so_dst = Path(__file__).resolve().parent / "_backend.so"
     if so_src.exists():
         shutil.copy2(so_src, so_dst)

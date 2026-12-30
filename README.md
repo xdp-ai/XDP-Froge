@@ -1,58 +1,38 @@
-# XDP-Forge
+# XDP-Forge (`MyModel`)
 
-> *Forge open-source LLMs at Rust speed.*
+> **Forge open-source LLMs at Rust speed.**
 
-[![CI](https://github.com/xdp-ai/XDP-Froge/actions/workflows/ci.yml/badge.svg)](https://github.com/xdp-ai/XDP-Froge/actions/workflows/ci.yml) · [Releases](https://github.com/xdp-ai/XDP-Froge/releases)
-
-**XDP-Forge** (known as `MyModel` in code) is a library for training and fine-tuning open-source LLMs, built in Rust for speed and memory efficiency, with a simple Python interface.
-
-> ⚠️ **Warning:** Training requires an **NVIDIA GPU** with **CUDA Toolkit** (`nvcc`). CPU mode is for smoke tests only.
-
-🌐 Website: https://xdp-froge.netlify.app/
+**XDP-Forge** (`mymodel`) is a lightweight LLM fine-tuning library with a **pure-Rust training engine** (`PyO3` + `candle-core`) and a **clean Python API**. It is designed to train and merge Llama-style causal language models efficiently on consumer and cloud GPUs (such as NVIDIA Tesla T4, 15 GB VRAM).
 
 ---
 
-## Contents
+## Highlights
 
-- [What makes it special?](#what-makes-it-special)
-- [Installation](#installation)
-- [Quick Start](#quick-start)
-- [CLI Commands](#cli-commands)
-- [Hardware-Aware Auto-Config](#hardware-aware-auto-config)
-- [Checkpoints & Resume](#checkpoints--resume)
-- [Merge & Grow](#merge--grow)
-- [Python API](#python-api)
-- [Project Layout](#project-layout)
-- [Tests](#tests)
-- [License](#license)
+- **Pure-Rust training loop** — LoRA fine-tuning, gradient checkpointing, chunked cross-entropy, AdamW, and `GradScaler` without Python loop overhead.
+- **Hardware-aware auto-config** — Automatically selects `dtype` (`f16` / `bf16`), `seq_len`, `lora_r`, `grad_accum`, and `gradient_checkpointing` from detected GPU VRAM.
+- **Multi-dataset support** — Pass a single Hugging Face dataset ID, a local `.jsonl` file, or a mixed list `data=["ds1", "ds2", "local.jsonl"]`.
+- **Automatic chat template** — Uses `tokenizer.apply_chat_template()` when available, with a safe instruction/response fallback.
+- **Live progress & telemetry** — Streams per-step metrics to stdout (`[XDP] step ...`) and writes structured `telemetry.jsonl`.
+- **Auto-resume & anti-forgetting** — Saves `adapter.safetensors`, `optimizer.safetensors`, and `trainer_state.json`; resumes seamlessly from the latest checkpoint.
+- **Post-training utilities** — Built-in LoRA merging, GGUF export (`mm.export_gguf`), Hugging Face Hub upload (`mm.push_to_hub`), and telemetry plotting (`mm.plot_telemetry`).
+- **Alignment helpers** — Baseline GRPO orchestration (`run_grpo`) plus numerically stable DPO loss (`mm.dpo_loss_scalar`) and SFT loss masking (`mm.build_sft_loss_mask`).
+- **Colab-ready** — Auto-detects `/content/drive` (`noexec`) and builds Rust artifacts in `/tmp/xdp_target`.
 
 ---
 
-## What makes it special?
+## Supported Architectures
 
-- **Pure-Rust training** with no Python loop overhead — faster.
-- **Low memory** via Chunked Cross-Entropy and mixed precision (F16/BF16 for QKV, F32 for softmax/LoRA/RoPE).
-- **Auto-resume** after any stop, saving full trainer and optimizer state.
-- **Auto-reports** in `jsonl` and `summary.md` formats.
-- **Auto-config** of `seq_len`, `lora_r`, `grad_accum` from your GPU's free VRAM.
-- **LoRA/rsLoRA** support for lightweight fine-tuning.
-- **Merge & grow** the model by adding identity-safe layers without forgetting.
-- **Fast text generation** with KV-cache (greedy and top-p).
-- **Optional GRPO** reinforcement learning for better answers.
-- **Auto data cleaning:** deduplication and short-text filtering.
-- **Compatible with any Llama-style model** via `config.json` auto-detection.
+Configured through a single registry table (`MODEL_SPECS` in `rust/crates/models/src/lib.rs`):
 
-### Current limitations
-
-- Single-device training only (multi-GPU detection exists, DDP sync planned).
-- GRPO is a simplified baseline with a built-in text reward (10 updates, up to 8 prompts per update).
-- Building requires Rust; on Windows also needs Visual Studio C++ Build Tools.
-
-### Planned features (not yet enabled)
-
-Flash Attention (Ampere+) · fp8 · SWA · QLoRA · KV-cache quantization · Curriculum Learning
-
-> These options are accepted by the API but **ignored** in the Rust core until implemented.
+| `model_type` | Status | Notes |
+|--------------|--------|-------|
+| `llama` | Verified | GQA + RoPE + RMSNorm |
+| `mistral` | Verified | GQA + RoPE + RMSNorm + `sliding_window` |
+| `qwen2` | Verified | GQA + RoPE + RMSNorm + `attention_bias=true` |
+| `qwen3`, `smollm2`, `yi` | Declared (unverified) | Llama-compatible; not yet validated on real weights |
+| `gemma`, `gemma2` | Unsupported (in progress) | `attn_logit_softcapping`, `final_logit_softcapping`, and `RMSNorm+1` implemented; not yet enabled in `MODEL_SPECS` |
+| `phi3`, `internlm2` | Unsupported | Fused `qkv_proj` / `wqkv` unpacking required |
+| `deepseek_v2`, `mixtral`, `mamba` | Unsupported | Explicitly rejected with `RtError::InvalidArg` |
 
 ---
 
@@ -60,241 +40,181 @@ Flash Attention (Ampere+) · fp8 · SWA · QLoRA · KV-cache quantization · Cur
 
 ### Requirements
 
-- Python 3.9+
-- Rust: https://rustup.rs
-- NVIDIA GPU with CUDA Toolkit (for training)
-- Windows only: Visual Studio C++ Build Tools
+- **Python** 3.9+ (tested on 3.12 / 3.13)
+- **Rust** toolchain ([rustup.rs](https://rustup.rs))
+- **NVIDIA GPU + CUDA Toolkit** (`nvcc`) for training
+- **Windows builds only:** [Visual Studio C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) (`cl.exe` / `link.exe`)
 
-### Steps
+### Local setup (`.venv`)
 
 ```bash
+python -m venv .venv
+source .venv/bin/activate        # Windows: .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 ```
 
-**Auto-build (recommended):** On first `import mymodel` or `python main.py`, the Rust backend builds automatically (< 50 MB wheel), linked to your system CUDA libraries.
-
-**Manual build (CUDA):**
+### Build the CUDA backend manually
 
 ```bash
-export CUDA_COMPUTE_CAP=75   # 75=T4 | 80=A100 | 86=RTX 30xx | 89=L4/RTX 40xx
+export CUDA_COMPUTE_CAP=75       # 75=T4 | 80=A100 | 86=RTX 30xx | 89=L4/RTX 40xx
 export PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1
+export CARGO_TARGET_DIR=/tmp/xdp_target   # Recommended on Google Colab / Drive
+
 cd rust/crates/py_backend
-python -m maturin build --release --features cuda --auditwheel skip --out ../../../target/wheels
-cp ../../../target/release/libmymodel_rs.so ../../../python/mymodel/_backend.so
+python -m maturin build --release --features cuda --auditwheel skip --out /tmp/xdp_wheels
+cd ../../..
+cp /tmp/xdp_target/release/libmymodel_rs.so python/mymodel/_backend.so
+```
+
+### Verify environment
+
+```bash
+python -m mymodel doctor --smoke
 ```
 
 ---
 
 ## Quick Start
 
-### Step 1: Interactive setup (recommended)
-
-Detects hardware, picks optimal values, saves `configs/run_config.json`:
-
-```bash
-python main.py setup
-```
-
-### Step 2: Train
-
-```bash
-python main.py train
-```
-
-### Manual overrides
-
-```bash
-python main.py train \
-  --model dphn/Dolphin3.0-Llama3.2-1B \
-  --datasets aimar00/OpenFrontier-10K \
-  --steps 3000 --merge --grow-layers 2 \
-  --gradient-checkpointing --flash-attention
-```
-
-### Supported data formats (auto-detected)
-
-| Format | Example |
-|--------|---------|
-| `messages` | `{"messages": [{"role":"user","content":"Hi"},{"role":"assistant","content":"Hello"}]}` |
-| `conversations` | `{"conversations": [{"from":"human","value":"Hi"},{"from":"gpt","value":"Hello"}]}` |
-| `instruction`+`output` | `{"instruction":"Hi","input":"","output":"Hello"}` |
-| `prompt`+`solution` | `{"prompt":"Write a function","solution":"def f(): pass"}` |
-| `question`+`answer` | `{"question":"Hi","answer":"Hello"}` |
-| Single `text` | `{"text": "Hello world"}` |
-
-Auto-detection priority: `messages` > `conversations` > `instruction`+`output` > `prompt`+`solution` > `question`+`answer` > `text`.
-
-Empty or unusable rows are filtered automatically.
-
-### Validation data
-
-`--val-data` accepts an optional `u32_le` token shard. Without it:
-
-| Unique sequences | Behavior |
-|------------------|----------|
-| ≥ 40 | 5% used for validation |
-| 10–39 | `max(2, n/10)` sequences reserved |
-| < 10 | Validation disabled with warning; early stopping disabled |
-
-### GRPO data
-
-- If `data/grpo.jsonl` exists, GRPO runs automatically after supervised training, or use `--grpo-data`.
-- Each line needs `prompt` and `expected` string fields.
-- Alternative: aligned `data/prompts.jsonl` and `data/rewards.jsonl` files.
-- If no reward data found, GRPO is skipped with a log message.
-
----
-
-## CLI Commands
-
-| Command | Purpose |
-|---------|---------|
-| `python main.py setup` | Interactive hardware-aware setup |
-| `python main.py train` | Auto training with resume and NaN guard |
-| `python main.py merge` | Merge LoRA adapter, optionally grow layers |
-| `python main.py doctor` | Check GPUs, CUDA, backend status |
-| `python main.py report` | Print XDP-REPORT summary |
-
----
-
-## Hardware-Aware Auto-Config
-
-When `--seq-len` or `--lora-r` is not set, the trainer reads free VRAM from `nvidia-smi` and picks values based on the **lowest** available card:
-
-| Free VRAM | seq_len | lora_r | micro_bs | dtype |
-|-----------|---------|--------|----------|-------|
-| ≥ 24 GB | 1024 | 16 | 4 | BF16 |
-| 16–24 GB | 512 | 8 | 2 | BF16 |
-| 8–16 GB | 256 | 4 | 2 | FP16 |
-| 4–8 GB | 128 | 2 | 1 | FP16 |
-| < 4 GB | 64 | 2 | 1 | FP16 |
-
-- **`--gradient-checkpointing`**: reduces memory at the cost of compute. Recommended for < 8 GB VRAM. Does not work with `lora_dropout`.
-- **`--flash-attention`**: Ampere+ GPUs (SM ≥ 8.0), **planned but not yet enabled**.
-
----
-
-## Checkpoints & Resume
-
-- Each `checkpoint-<step>/` holds: LoRA weights, optimizer state, trainer state (scheduler, scaler, validation history).
-- Running the same command again resumes from the latest valid checkpoint automatically.
-- `best/` holds weights with the lowest validation loss.
-- Older checkpoints without optimizer state resume weights only, with a warning.
-
-### GRPO results
-
-- Saved in `grpo/`; `grpo/best/` holds weights with the best measured reward.
-- If the supervised adapter changes, old GRPO results move to `grpo.stale-<time>/` (not deleted).
-- Merge prefers `grpo/best`, then `best`, then latest checkpoint.
-
----
-
-## Merge & Grow
-
-After training, merge LoRA into the base model and optionally add layers to grow it:
-
-```bash
-python main.py merge \
-  --adapter runs/auto/best/adapter.safetensors \
-  --grow-layers 2
-```
-
-New layers start with zero-initialized `o_proj` and `down_proj`, so `x + 0 + 0 = x` at insertion — **no degradation** of existing knowledge.
-
-Output saved to `models/merged/model.safetensors` with `config.json` and tokenizer files.
-
----
-
-## Python API
+### 1. High-level Python API (`mm.train`)
 
 ```python
-import sys; sys.path.insert(0, "python")
 import mymodel as mm
 
-# Device info
-print(mm.detect_gpus())              # list of GPUs
-print(mm.auto_plan(seq_len=256))     # dtype / grad_accum / micro_bs
-print(mm.auto_hardware_plan())       # full HW-aware plan
-
-# Training
 mm.train(
-    "models/base_model", "data/train.bin",
-    out_dir="runs/exp1", steps=None, save_every=100,
-    val_data_path="data/val.bin",
+    model="dphn/Dolphin3.0-Llama3.2-1B",
+    data=[
+        "tatsu-lab/alpaca",
+        "data/custom.jsonl",
+    ],
+    out="runs/my_run",
+    steps=200,
+    max_seq_len=512,
+    lora_r=16,
+    lora_alpha=32.0,
+    gradient_checkpointing=True,
+    merge=True,
 )
+```
 
-# Load model, merge LoRA, export safetensors
-m = mm.AutoModel.from_pretrained("models/base_model", dtype="f16", device="cuda")
-m.inject_lora(["q_proj", "k_proj", "v_proj", "o_proj"], r=8, alpha=16.0, dropout=0.1)
-m.load_lora_safetensors("runs/exp1/best/adapter.safetensors")
-m.merge_lora()
-m.save_safetensors("models/merged/model.safetensors")
+For gated Hugging Face models (such as `meta-llama/Llama-3.2-1B`), accept the license on Hugging Face and export your token:
 
-# Merge then grow
-m.merge_and_grow(add_layers=2)
-m.save_safetensors("models/merged_grown/model.safetensors")
+```bash
+export HF_TOKEN="hf_..."
+```
 
-# Response scoring (Word-boundary + F1) and GRPO advantages
-s = mm.rl.score_response("Use parameterized queries.", expected="parameterized queries")
-adv = mm.rl.compute_advantages([s["total_reward"], 0.0])
+### 2. CLI (`python -m mymodel`)
 
-# Image processing (Pillow/OpenCV -> Tensor)
-img = mm.vision.load_image_tensor("frame.jpg", size=(640, 640), device="cuda")
+```bash
+# Train from a pre-tokenized u32_le .bin shard
+python -m mymodel train \
+    --model models/base_model \
+    --data data/train.bin \
+    --out runs/cli_run \
+    --steps 200 \
+    --seq-len 512 \
+    --lora-r 16 \
+    --lora-alpha 32.0 \
+    --gradient-checkpointing \
+    --merge
 
-# Generate reports (errors, warnings, hints)
-mm.reports.generate_summary()
+# Inspect hardware and build tools
+python -m mymodel doctor --smoke
+
+# Merge a LoRA adapter manually
+python -m mymodel merge \
+    --base models/base_model \
+    --adapter runs/cli_run/best/adapter.safetensors \
+    --out runs/cli_run/merged
+```
+
+### 3. Post-training utilities
+
+```python
+import mymodel as mm
+
+# Plot loss, ema_loss, ppl, and throughput from telemetry.jsonl
+mm.plot_telemetry("runs/my_run/telemetry.jsonl", "runs/my_run/telemetry.png")
+
+# Convert a merged model to GGUF (requires llama.cpp)
+mm.export_gguf("runs/my_run/merged", "runs/my_run/model.gguf", quantization="f16")
+
+# Upload a merged model or adapter to Hugging Face Hub
+url = mm.push_to_hub("runs/my_run/merged", repo_id="username/my-model", private=False)
+print(url)
+```
+
+### 4. Compare base vs. merged model
+
+```bash
+python scripts/eval_compare.py \
+    --base models/base_model \
+    --merged runs/my_run/merged \
+    --out runs/eval_compare.jsonl
 ```
 
 ---
 
-## Alternative commands via `python -m mymodel`
+## Verified Benchmark (Google Colab — Tesla T4, 15 GB VRAM)
+
+Measured directly with `mm.train()` on `dphn/Dolphin3.0-Llama3.2-1B` (~1B params, `LlamaForCausalLM`) + `tatsu-lab/alpaca` (`f16`, `seq_len=512`, `lora_r=8`, `grad_accum=4`, `gradient_checkpointing=True`):
+
+![Tesla T4 Training Telemetry](image/t4_benchmark.jpg)
+
+| Metric | Start (Step 1) | Final (Step 50) |
+|--------|----------------|-----------------|
+| `ema_loss` | `2.0578` | `1.8965` |
+| `val_loss` | — | `1.7231` |
+| `ema_ppl` | `7.83` | `6.66` (`step ppl: 4.91`) |
+| Throughput (`tok/s`) | `149.2` | `407.4` (avg `404.0`, peak `439.7`) |
+| Step time | `13.73s` | `~5.03s` |
+| Total tokens | `2,048` | `102,400` |
+| Total runtime (50 steps) | — | `253.5s` (~4.2 min) |
+
+---
+
+## Google Colab
+
+Open [`notebooks/xdp_forge_colab.ipynb`](notebooks/xdp_forge_colab.ipynb), select **Runtime → Change runtime type → T4 GPU**, and run the cells in order. The notebook builds Rust inside `/tmp/xdp_target` to avoid Google Drive's `noexec` restriction.
+
+---
+
+## Running Tests
 
 ```bash
-PYTHONPATH=python python -m mymodel doctor
-PYTHONPATH=python python -m mymodel train --model models/base_model --data data/train.bin --out runs/exp1 --lora-dropout 0.1
-PYTHONPATH=python python -m mymodel train-grpo --model models/base_model --out runs/exp1
-PYTHONPATH=python python -m mymodel merge --base models/base_model --adapter runs/exp1/best/adapter.safetensors --out models/merged --grow-layers 2
-PYTHONPATH=python python -m mymodel report
+# Python unit tests
+python -m unittest discover -s tests -v
+
+# Rust model registry & config tests
+cargo test -p models --no-default-features
+
+# Rust runtime tests (including NF4 quantization)
+cargo test -p rt_core --no-default-features
 ```
 
 ---
 
 ## Project Layout
 
-| Path | Role |
-|------|------|
-| `rust/crates/rt_core/` | Core: Tensors, nn layers, LoRA, optimizers, data, RL, vision |
-| `rust/crates/models/` | Dynamic `ModelConfig` and registry |
-| `rust/crates/py_backend/` | PyO3 native module (`mymodel._backend`) |
-| `rust/crates/xdp_logging/` | Unified `[XDP-SYSTEM]` logging |
-| `python/mymodel/` | Python frontend |
-| `main.py` | Main CLI tool |
-| `configs/run_config.json` | Saved setup config (auto-created) |
-| `configs/model.env` | Shell-compatible path defaults |
-| `guard/forgetting_guard.py` | Anti-forgetting tools |
-| `scripts/prepare_cpu.py` | CPU data prep and build helper |
-| `tests/` | Python tests |
-
----
-
-## Tests
-
-```bash
-cargo test --workspace
-python -m unittest discover -s tests -v
+```text
+MyModel/
+├── python/mymodel/          # Python API, CLI, auto-config, extras, GRPO/DPO/SFT helpers
+├── rust/crates/
+│   ├── models/              # ModelRegistry, ModelConfig, GenericCausalLM
+│   ├── rt_core/             # Tensors, LoRA, AdamW, GradScaler, norms, NF4 quant, shards
+│   ├── py_backend/          # PyO3 native extension (_backend.so)
+│   ├── llm_core/            # Legacy standalone crate
+│   └── trainer/             # Legacy CLI crate (depends on llm_core)
+├── notebooks/               # Google Colab notebook
+├── scripts/                 # Data prep & base-vs-merged evaluation scripts
+└── tests/                   # Python unit tests
 ```
 
 ---
 
-## Releases
+## Notes & Known Constraints
 
-Published builds available on the [Releases](https://github.com/xdp-ai/XDP-Froge/releases) page.
-
-[![Architecture diagram](https://gitdiagram.com/diagram-badge.svg)](https://gitdiagram.com/xdp-ai/xdp-froge?utm_source=readme&utm_medium=badge)
-[![Architecture diagram of xdp-ai/xdp-froge](https://gitdiagram.com/xdp-ai/xdp-froge/diagram.png)](https://gitdiagram.com/xdp-ai/xdp-froge?utm_source=readme&utm_medium=picture)
-
----
-
-## License
-
-MIT
+- **Single-device training:** Multi-GPU DDP is not implemented yet.
+- **`lora_dropout` + `gradient_checkpointing`:** Cannot be combined (`ValueError` raised in Python before calling Rust).
+- **Planned / stubbed flags:** `flash_attention`, `swa`, `fp8`, `kv_cache_quant`, `qlora`, and `curriculum` emit a warning when `strict=False` (default) or raise `NotImplementedError` when `strict=True`.
+- **Legacy crates:** `rust/crates/llm_core` and `rust/crates/trainer` are retained for reference and are not part of the active Python backend path.

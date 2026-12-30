@@ -95,7 +95,7 @@ def train(
     data_path: str,
     out_dir: str = "runs/auto",
     steps=None,
-    seq_len: int = 512,
+    seq_len: Optional[int] = None,
     lr: float = 1e-4,
     min_lr: float = 1e-5,
     warmup_ratio: float = 0.03,
@@ -107,6 +107,7 @@ def train(
     save_every: int = 50,
     log_every: int = 1,
     target_tokens_per_step: int = 4096,
+    grad_accum: int = 1,
     val_data_path: Optional[str] = None,
     grpo_data_path: Optional[str] = None,
     gradient_checkpointing: bool = False,
@@ -119,39 +120,128 @@ def train(
     curriculum: bool = False,
     kv_cache_quant: bool = False,
     qlora: bool = False,
+    strict: bool = False,
 ) -> str:
     """Run the 100% pure-Rust automated training loop (`mymodel._C.train_rust`)."""
     from . import _backend as _C
+    from .cluster import auto_seq_len_for_vram, auto_grad_accum_for_vram, detect_gpus
 
-    telemetry = _C.train_rust(
-        str(model_dir),
-        str(data_path),
-        str(out_dir),
-        steps,
-        seq_len,
-        lr,
-        min_lr,
-        warmup_ratio,
-        weight_decay,
-        lora_r,
-        lora_alpha,
-        lora_dropout,
-        list(lora_targets) if lora_targets is not None else None,
-        save_every,
-        log_every,
-        target_tokens_per_step,
-        str(val_data_path) if val_data_path is not None else None,
-        gradient_checkpointing,
-        flash_attention,
-        gradient_clip,
-        label_smoothing,
-        swa,
-        fp8,
-        world_size,
-        curriculum,
-        kv_cache_quant,
-        qlora,
-    )
+    if not (0.0 <= lora_dropout < 1.0):
+        raise ValueError(f"lora_dropout must be in [0, 1), got {lora_dropout}")
+    if gradient_checkpointing and lora_dropout > 0.0:
+        raise ValueError(
+            "lora_dropout cannot be combined with gradient_checkpointing: "
+            "recomputation would draw a different dropout mask and corrupt gradients. "
+            "Set lora_dropout=0.0 or disable gradient_checkpointing."
+        )
+
+    unimplemented = [
+        name for enabled, name in [
+            (flash_attention, "flash_attention"),
+            (swa, "swa"),
+            (fp8, "fp8"),
+            (kv_cache_quant, "kv_cache_quant"),
+            (qlora, "qlora"),
+            (curriculum, "curriculum"),
+        ] if enabled
+    ]
+    if unimplemented:
+        msg = f"Unimplemented option(s) requested: {', '.join(unimplemented)}"
+        if strict:
+            raise NotImplementedError(msg + " (pass strict=False to ignore and warn only)")
+        system_log(msg + " — ignoring (strict=False)", "WARNING")
+
+    # Auto-compute seq_len from VRAM if not specified
+    if seq_len is None:
+        gpus = detect_gpus()
+        if gpus:
+            min_free = min(g["free_vram_mb"] for g in gpus)
+            seq_len = auto_seq_len_for_vram(min_free)
+        else:
+            seq_len = 128
+
+    # Auto-compute grad_accum from VRAM if not specified
+    if grad_accum <= 1:
+        gpus = detect_gpus()
+        if gpus:
+            min_free = min(g["free_vram_mb"] for g in gpus)
+            grad_accum = auto_grad_accum_for_vram(min_free, seq_len)
+        else:
+            grad_accum = 1
+
+    import threading
+
+    stop_tail = threading.Event()
+    tele_file = Path(out_dir) / "telemetry.jsonl"
+
+    def _tail_telemetry() -> None:
+        pos = 0
+        if tele_file.is_file():
+            try:
+                pos = tele_file.stat().st_size
+            except OSError:
+                pos = 0
+        while not stop_tail.is_set():
+            if tele_file.is_file():
+                try:
+                    with tele_file.open("r", encoding="utf-8") as tf:
+                        tf.seek(pos)
+                        for line in tf:
+                            line = line.strip()
+                            if not line:
+                                continue
+                            try:
+                                r = json.loads(line)
+                                print(
+                                    f"[XDP] step {r.get('step')}/{r.get('total_steps')} | "
+                                    f"loss={r.get('loss', 0):.4f} | ema={r.get('ema_loss', 0):.4f} | "
+                                    f"ppl={r.get('ppl', 0):.2f} | lr={r.get('lr', 0):.2e} | "
+                                    f"tok/s={r.get('tok_s', 0):.1f} | eta={r.get('eta_s', 0):.0f}s",
+                                    flush=True,
+                                )
+                            except json.JSONDecodeError:
+                                pass
+                        pos = tf.tell()
+                except OSError:
+                    pass
+            stop_tail.wait(1.0)
+
+    tail_thread = threading.Thread(target=_tail_telemetry, daemon=True)
+    tail_thread.start()
+    try:
+        telemetry = _C.train_rust(
+            str(model_dir),
+            str(data_path),
+            str(out_dir),
+            steps,
+            seq_len,
+            lr,
+            min_lr,
+            warmup_ratio,
+            weight_decay,
+            lora_r,
+            lora_alpha,
+            lora_dropout,
+            list(lora_targets) if lora_targets is not None else None,
+            save_every,
+            log_every,
+            target_tokens_per_step,
+            grad_accum,
+            str(val_data_path) if val_data_path is not None else None,
+            gradient_checkpointing,
+            flash_attention,
+            gradient_clip,
+            label_smoothing,
+            swa,
+            fp8,
+            world_size,
+            curriculum,
+            kv_cache_quant,
+            qlora,
+        )
+    finally:
+        stop_tail.set()
+        tail_thread.join(timeout=2.0)
     if swa:
         _swa_average(out_dir, keep_last=5)
     run_grpo(

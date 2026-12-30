@@ -962,6 +962,7 @@ fn validate_checkpoint(
     save_every=50,
     log_every=1,
     target_tokens_per_step=4096,
+    grad_accum=1,
     val_data_path=None,
     gradient_checkpointing=false,
     flash_attention=false,
@@ -992,6 +993,7 @@ fn train_rust(
     save_every: usize,
     log_every: usize,
     target_tokens_per_step: usize,
+    grad_accum: usize,
     val_data_path: Option<String>,
     gradient_checkpointing: bool,
     flash_attention: bool,
@@ -1088,7 +1090,7 @@ fn train_rust(
     let mut scaler = GradScaler::default();
     let mut warmup_steps = ((total_steps as f64 * warmup_ratio).round() as usize).max(1);
     let mut sched = AdaptiveScheduler::new(lr, min_lr, warmup_steps);
-    let mut eff_accum = plan.grad_accum.max(1);
+    let mut eff_accum = grad_accum.max(1);
     let mut val_loss_best = f64::INFINITY;
     let mut bad_evals: usize = 0;
     let mut total_tokens: usize = 0;
@@ -1318,13 +1320,13 @@ fn train_rust(
                 let param_grads = model
                     .backward_checkpointed(&detached_inputs, &dloss_dlogits)
                     .map_err(to_py_err)?;
-                for (i, g) in param_grads.iter().enumerate() {
+                for (i, g) in param_grads.into_iter().enumerate() {
                     if let Some(grad) = g {
                         acc_grads[i] = Some(match acc_grads[i].take() {
                             Some(prev) => prev
-                                .broadcast_add(grad)
+                                .broadcast_add(&grad)
                                 .map_err(|e| to_py_err(e.into()))?,
-                            None => grad.clone(),
+                            None => grad,
                         });
                     }
                 }

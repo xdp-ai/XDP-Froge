@@ -67,6 +67,19 @@ class FakeTokenizer:
 
 
 def load_trainer():
+    saved = {}
+    keys = [
+        "mymodel",
+        "mymodel.optim",
+        "transformers",
+        "mymodel.cluster",
+        "mymodel.models",
+        "mymodel.rl",
+        "mymodel.trainer",
+    ]
+    for k in keys:
+        saved[k] = sys.modules.get(k)
+
     def stub(name, **attrs):
         module = types.ModuleType(name)
         module.__dict__.update(attrs)
@@ -84,13 +97,24 @@ def load_trainer():
         score_response=lambda text, expected: {"total_reward": 1.0},
         compute_advantages=lambda rewards: [0.0] * len(rewards),
     )
-    return importlib.import_module("mymodel.trainer")
+    sys.modules.pop("mymodel.trainer", None)
+    mod = importlib.import_module("mymodel.trainer")
+    return mod, saved
+
+
+def restore_modules(saved):
+    for k, v in saved.items():
+        if v is None:
+            sys.modules.pop(k, None)
+        else:
+            sys.modules[k] = v
 
 
 class GrpoTests(unittest.TestCase):
     def setUp(self):
         EVENTS.clear()
-        self.trainer = load_trainer()
+        self.trainer, saved = load_trainer()
+        self.addCleanup(restore_modules, saved)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.out = Path(tmp.name)

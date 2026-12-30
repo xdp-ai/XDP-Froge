@@ -188,6 +188,65 @@ impl Tensor {
         Ok(Self::from_candle(loss))
     }
 
+        /// Chunked cross-entropy with a per-token loss mask.
+    /// `mask` has shape matching the flattened targets: `1.0` = active token, `0.0` = ignored
+    /// (prompt or padding). The loss is the sum of masked token losses divided by the
+    /// number of active tokens, so masked rows contribute nothing to value or gradient.
+    /// If every mask entry is 0, returns a zero loss (no gradient reaches the model).
+    /// Label smoothing uses the global mean of log-probs, matching `cross_entropy_smooth`.
+    pub fn chunked_cross_entropy_masked(
+        logits: &Self,
+        targets: &Self,
+        mask: &Self,
+        chunk_size: usize,
+        label_smoothing: f64,
+    ) -> Result<Self> {
+        let (n, vocab) = if logits.inner.rank() == 3 {
+            let (b, s, v) = logits.inner.dims3()?;
+            (b * s, v)
+        } else {
+            logits.inner.dims2()?
+        };
+        let cs = chunk_size.max(1);
+        let eps = label_smoothing.clamp(0.0, 1.0);
+        let flat_l = logits.inner.reshape((n, vocab))?;
+        let flat_t = targets.inner.reshape((n,))?;
+        let flat_m = mask.inner.reshape((n,))?.to_dtype(candle_core::DType::F32)?;
+        let active_count = flat_m.sum_all()?.to_scalar::<f32>()? as f64;
+        if active_count <= 0.0 {
+            return Ok(Self::from_candle(candle_core::Tensor::new(0f32, flat_l.device())?));
+        }
+        // Global mean of log-probs over all active+ignored rows of this chunk set is
+        // computed per chunk as a sum, then divided by total elements (n * vocab),
+        // matching `cross_entropy_smooth`'s `mean_all` semantics.
+        let total_elems = (n * vocab) as f64;
+        let mut weighted_sum: Option<candle_core::Tensor> = None;
+        let mut start = 0;
+        while start < n {
+            let len = (n - start).min(cs);
+            let lc = flat_l.narrow(0, start, len)?.to_dtype(candle_core::DType::F32)?;
+            let tc = flat_t
+                .narrow(0, start, len)?
+                .to_dtype(candle_core::DType::I64)?
+                .reshape((len, 1))?;
+            let mc = flat_m.narrow(0, start, len)?;
+            let log_probs = ops::log_softmax(&lc, candle_core::D::Minus1)?;
+            let nll_vec = log_probs.gather(&tc, 1)?.squeeze(1)?.neg()?;
+            let nll_part = nll_vec.mul(&mc)?.sum_all()?.affine(1.0 / active_count, 0.0)?;
+            let smooth_part = log_probs.sum_all()?.neg()?.affine(1.0 / total_elems, 0.0)?;
+            let part = (nll_part.affine(1.0 - eps, 0.0)? + smooth_part.affine(eps, 0.0)?)?;
+            weighted_sum = Some(match weighted_sum {
+                Some(sum) => sum.add(&part)?,
+                None => part,
+            });
+            start += len;
+        }
+        match weighted_sum {
+            Some(loss) => Ok(Self::from_candle(loss)),
+            None => Ok(Self::from_candle(candle_core::Tensor::new(0f32, flat_l.device())?)),
+        }
+    }
+
     pub fn item_f32(&self) -> Result<f32> {
         Ok(self.inner.to_dtype(candle_core::DType::F32)?.to_scalar::<f32>()?)
     }
@@ -202,5 +261,69 @@ impl Tensor {
 
     pub fn mean_keepdim_last(&self) -> Result<Self> {
         Ok(Self::from_candle(self.inner.mean_keepdim(D::Minus1)?))
+    }
+}
+
+#[cfg(test)]
+mod masked_ce_tests {
+    use super::*;
+    use crate::device::{DType, Device};
+
+    fn make_inputs(n: usize, vocab: usize) -> (Tensor, Tensor) {
+        let data: Vec<f32> = (0..n * vocab)
+            .map(|i| ((i * 37 % 101) as f32) / 25.0 - 2.0)
+            .collect();
+        let logits = Tensor::from_f32(data, &[n, vocab], Device::Cpu).unwrap();
+        let tg: Vec<u32> = (0..n).map(|i| (i * 7 % vocab) as u32).collect();
+        let targets = Tensor::from_u32(tg, &[n], Device::Cpu).unwrap();
+        (logits, targets)
+    }
+
+    #[test]
+    fn masked_all_ones_matches_unmasked_without_smoothing() {
+        let (l, t) = make_inputs(7, 5);
+        let mask = Tensor::from_f32(vec![1.0; 7], &[7], Device::Cpu).unwrap();
+        let a = Tensor::chunked_cross_entropy_masked(&l, &t, &mask, 3, 0.0).unwrap();
+        let b = Tensor::chunked_cross_entropy(&l, &t, 3, 0.0).unwrap();
+        let (va, vb) = (a.item_f32().unwrap(), b.item_f32().unwrap());
+        assert!((va - vb).abs() < 1e-5, "masked={va} unmasked={vb}");
+    }
+
+    #[test]
+    fn masked_all_ones_matches_unmasked_with_smoothing() {
+        let (l, t) = make_inputs(7, 5);
+        let mask = Tensor::from_f32(vec![1.0; 7], &[7], Device::Cpu).unwrap();
+        let a = Tensor::chunked_cross_entropy_masked(&l, &t, &mask, 3, 0.1).unwrap();
+        let b = Tensor::chunked_cross_entropy(&l, &t, 3, 0.1).unwrap();
+        let (va, vb) = (a.item_f32().unwrap(), b.item_f32().unwrap());
+        assert!((va - vb).abs() < 1e-5, "masked={va} unmasked={vb}");
+    }
+
+    #[test]
+    fn masked_rows_do_not_affect_loss() {
+        // Active rows: first 4. Append 3 garbage rows with mask 0.
+        let (l4, t4) = make_inputs(4, 5);
+        let mut data = l4.to_vec_f32().unwrap();
+        let mut tg = t4.to_vec_f32().unwrap().iter().map(|&x| x as u32).collect::<Vec<_>>();
+        for i in 0..3 {
+            data.extend((0..5).map(|j| 1000.0 * (i as f32 + 1.0) - j as f32));
+            tg.push(((i * 3) % 5) as u32);
+        }
+        let l7 = Tensor::from_f32(data, &[7, 5], Device::Cpu).unwrap();
+        let t7 = Tensor::from_u32(tg, &[7], Device::Cpu).unwrap();
+        let mask = Tensor::from_f32(vec![1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0], &[7], Device::Cpu).unwrap();
+        let masked = Tensor::chunked_cross_entropy_masked(&l7, &t7, &mask, 2, 0.0)
+            .unwrap().item_f32().unwrap();
+        let reference = Tensor::chunked_cross_entropy_masked(&l4, &t4, &Tensor::from_f32(vec![1.0; 4], &[4], Device::Cpu).unwrap(), 2, 0.0)
+            .unwrap().item_f32().unwrap();
+        assert!((masked - reference).abs() < 1e-5, "masked={masked} reference={reference}");
+    }
+
+    #[test]
+    fn masked_all_zero_returns_zero_loss() {
+        let (l, t) = make_inputs(4, 5);
+        let mask = Tensor::from_f32(vec![0.0; 4], &[4], Device::Cpu).unwrap();
+        let v = Tensor::chunked_cross_entropy_masked(&l, &t, &mask, 2, 0.0).unwrap().item_f32().unwrap();
+        assert_eq!(v, 0.0);
     }
 }

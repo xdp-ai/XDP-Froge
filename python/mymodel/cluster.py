@@ -51,10 +51,10 @@ def auto_plan(seq_len: int = 512, target_tokens_per_step: int = 4096):
 # ---------------------------------------------------------------------------
 
 def auto_seq_len_for_vram(vram_mb: int) -> int:
-    """Pick `seq_len` from free VRAM per GPU. Conservative for low-VRAM cards."""
-    if vram_mb >= 24_000:
+    """Pick `seq_len` from free VRAM per GPU. 16 GB-class cards (e.g. T4 ~14.9 GB free) get 512."""
+    if vram_mb >= 22_000:
         return 1024
-    if vram_mb >= 16_000:
+    if vram_mb >= 14_000:
         return 512
     if vram_mb >= 8_000:
         return 256
@@ -64,14 +64,25 @@ def auto_seq_len_for_vram(vram_mb: int) -> int:
 
 
 def auto_lora_r_for_vram(vram_mb: int) -> int:
-    """Pick LoRA rank from free VRAM per GPU. Smaller rank = less trainable params."""
-    if vram_mb >= 16_000:
+    """Pick LoRA rank from free VRAM per GPU. 16 GB-class cards (e.g. T4 ~14.9 GB free) get 16."""
+    if vram_mb >= 14_000:
         return 16
     if vram_mb >= 8_000:
         return 8
     if vram_mb >= 4_000:
         return 4
     return 2
+
+
+def auto_grow_layers(train_tokens: int) -> int:
+    """Suggest how many identity-safe decoder layers to append during merge based on token count."""
+    if train_tokens >= 50_000_000:
+        return 4
+    if train_tokens >= 10_000_000:
+        return 2
+    if train_tokens >= 2_000_000:
+        return 1
+    return 0
 
 
 def auto_grad_accum_for_vram(vram_mb: int, seq_len: int, target_tokens_per_step: int = 4096) -> int:

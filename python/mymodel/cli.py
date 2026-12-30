@@ -49,6 +49,7 @@ def _smoke_test() -> int:
 
 
 def cmd_doctor(_args):
+    import platform
     from . import auto_plan, detect_gpus, supported_model_types
 
     gpus = detect_gpus()
@@ -59,6 +60,15 @@ def cmd_doctor(_args):
         print(f"  - cuda:{g['index']} | {g['name']} | {g['free_vram_mb']}/{g['total_vram_mb']} MB | SM {g['compute_cap']}")
     print(f"AutoPlan: {plan}")
     print(f"Supported architectures: {supported_model_types()}")
+    if platform.system() == "Windows":
+        has_cl = bool(shutil.which("cl"))
+        has_link = bool(shutil.which("link"))
+        print(f"Windows MSVC build tools: cl.exe={'found' if has_cl else 'missing'}, link.exe={'found' if has_link else 'missing'}")
+        if not (has_cl and has_link):
+            print(
+                "Hint: Building the Rust backend on Windows requires Visual Studio C++ Build Tools: "
+                "https://visualstudio.microsoft.com/visual-cpp-build-tools/"
+            )
     if not gpus:
         print("Hint: No GPU detected. Training will run on CPU (smoke tests only).")
     if getattr(_args, "smoke", False):
@@ -68,7 +78,8 @@ def cmd_doctor(_args):
 
 
 def cmd_train(args):
-    from . import reports, train
+    from . import reports
+    from .trainer import train
 
     reports.info(
         "train",
@@ -87,12 +98,46 @@ def cmd_train(args):
             lora_alpha=args.lora_alpha,
             lora_dropout=args.lora_dropout,
             save_every=args.save_every,
+            grad_accum=args.grad_accum if args.grad_accum is not None else 1,
             val_data_path=args.val_data,
             grpo_data_path=args.grpo_data,
             gradient_checkpointing=args.gradient_checkpointing,
             flash_attention=args.flash_attention,
+            strict=args.strict,
         )
         reports.info("train", f"Training completed. Telemetry: {tele}")
+        if args.merge:
+            import argparse as _ap
+            out_path = Path(args.out)
+            adapter = out_path / "best" / "adapter.safetensors"
+            if not adapter.is_file():
+                ckpts = sorted(
+                    [p for p in out_path.iterdir() if p.is_dir() and p.name.startswith("checkpoint-")],
+                    key=lambda p: int(p.name.split("-", 1)[1]) if p.name.split("-", 1)[1].isdigit() else 0,
+                )
+                if ckpts:
+                    adapter = ckpts[-1] / "adapter.safetensors"
+            if adapter.is_file():
+                cmd_merge(_ap.Namespace(
+                    base=args.model,
+                    adapter=str(adapter),
+                    out=str(out_path / "merged"),
+                    lora_r=args.lora_r,
+                    lora_alpha=args.lora_alpha,
+                    targets="q_proj,k_proj,v_proj,o_proj",
+                    grow_layers=args.grow_layers,
+                ))
+            else:
+                reports.warn("merge", "Merge requested but no adapter.safetensors found.")
+        if args.grpo:
+            from .trainer import run_grpo
+            run_grpo(
+                model_dir=args.model,
+                out_dir=args.out,
+                data_path=args.grpo_data,
+                lora_r=args.lora_r,
+                lora_alpha=args.lora_alpha,
+            )
     except KeyboardInterrupt:
         reports.warn("train", "Training interrupted by user (last valid checkpoint kept).")
     except Exception as exc:
@@ -177,7 +222,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_train.add_argument("--grpo-data", default=None, help="GRPO JSONL path (auto-detects data/grpo.jsonl)")
     p_train.add_argument("--out", default="runs/auto", help="Output directory")
     p_train.add_argument("--steps", type=int, default=0, help="0 = auto from shard size")
-    p_train.add_argument("--seq-len", type=int, default=512)
+    p_train.add_argument("--seq-len", type=int, default=None, help="Sequence length (None = auto from VRAM)")
+    p_train.add_argument("--grad-accum", type=int, default=None, help="Gradient accumulation steps (None = auto from VRAM)")
+    p_train.add_argument("--val-split", type=float, default=0.05, help="Validation split ratio")
+    p_train.add_argument("--merge", action="store_true", help="Merge LoRA adapter into base model after training")
+    p_train.add_argument("--grow-layers", type=int, default=0, help="Add N identity-safe decoder layers when merging")
+    p_train.add_argument("--grpo", action="store_true", help="Run GRPO reinforcement learning after training")
+    p_train.add_argument("--seed", type=int, default=42, help="Random seed")
+    p_train.add_argument("--no-strict", dest="strict", action="store_false", help="Warn instead of raising on unimplemented flags")
+    p_train.set_defaults(strict=False)
     p_train.add_argument("--lr", type=float, default=1e-4)
     p_train.add_argument("--lora-r", type=int, default=8)
     p_train.add_argument("--lora-alpha", type=float, default=16.0)

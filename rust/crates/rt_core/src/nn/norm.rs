@@ -19,6 +19,14 @@ impl RmsNorm {
         Ok(Self { weight, eps })
     }
 
+    /// Load Gemma/Gemma2-style RMSNorm where the effective scale is `(1.0 + weight)`.
+    /// Shifting at load time gives zero runtime overhead in `forward_candle`.
+    pub fn load_gemma(size: usize, eps: f64, vb: candle_nn::VarBuilder) -> Result<Self> {
+        let raw = vb.get_with_hints(size, "weight", candle_nn::Init::Const(0.0))?;
+        let weight = (raw + 1.0)?;
+        Ok(Self { weight, eps })
+    }
+
     pub fn weight(&self) -> &candle_core::Tensor {
         &self.weight
     }

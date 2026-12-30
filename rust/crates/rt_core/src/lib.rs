@@ -4,6 +4,7 @@
 pub mod cluster;
 pub mod complex;
 pub mod data;
+pub mod quant;
 pub mod device;
 pub mod io;
 pub mod nn;

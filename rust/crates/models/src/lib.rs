@@ -70,20 +70,96 @@ pub trait CausalLM: Send {
     }
 }
 
+/// Single source of truth for supported and explicitly unsupported architectures.
+pub struct ModelSpec {
+    pub model_type: &'static str,
+    pub family: &'static str,
+    pub supported: bool,
+    pub verified: bool,
+    pub note: &'static str,
+}
+
+pub const MODEL_SPECS: &[ModelSpec] = &[
+    ModelSpec { model_type: "llama", family: "llama", supported: true, verified: true, note: "GQA + RoPE + RMSNorm" },
+    ModelSpec { model_type: "mistral", family: "mistral", supported: true, verified: true, note: "GQA + RoPE + RMSNorm + sliding_window" },
+    ModelSpec { model_type: "qwen2", family: "qwen2", supported: true, verified: true, note: "GQA + RoPE + RMSNorm + QKV bias" },
+    ModelSpec { model_type: "qwen3", family: "qwen2", supported: true, verified: false, note: "Llama-compatible GQA + RoPE + RMSNorm (not yet verified)" },
+    ModelSpec { model_type: "smollm2", family: "llama", supported: true, verified: false, note: "Llama-compatible GQA + RoPE + RMSNorm (not yet verified)" },
+    ModelSpec { model_type: "yi", family: "llama", supported: true, verified: false, note: "Llama-compatible GQA + RoPE + RMSNorm (not yet verified)" },
+    ModelSpec { model_type: "internlm2", family: "llama", supported: false, verified: false, note: "fused wqkv weights require conversion before support" },
+    ModelSpec { model_type: "gemma", family: "gemma", supported: false, verified: false, note: "requires RMSNorm+1 and softcapping" },
+    ModelSpec { model_type: "gemma2", family: "gemma", supported: false, verified: false, note: "requires RMSNorm+1 and softcapping" },
+    ModelSpec { model_type: "phi3", family: "phi3", supported: false, verified: false, note: "requires fused qkv_proj unpacking" },
+    ModelSpec { model_type: "deepseek_v2", family: "mla", supported: false, verified: false, note: "MLA architecture not supported yet" },
+    ModelSpec { model_type: "mixtral", family: "moe", supported: false, verified: false, note: "MoE architecture not supported yet" },
+    ModelSpec { model_type: "mamba", family: "mamba", supported: false, verified: false, note: "Mamba SSM architecture not yet supported" },
+];
+
 /// Central registry that instantiates models from `config.json` (`model_type`).
 pub struct ModelRegistry;
 
 impl ModelRegistry {
     pub fn supported_types() -> &'static [&'static str] {
-        &["auto"]
+        &["llama", "mistral", "qwen2", "qwen3", "smollm2", "yi"]
     }
 
-    /// Automatically loads any open-source Transformer causal LM from `config.json`
-    /// without restricting to a hardcoded list of `model_type` names.
+    pub fn lookup(model_type: &str) -> Option<&'static ModelSpec> {
+        let lower = model_type.to_ascii_lowercase();
+        MODEL_SPECS.iter().find(|s| s.model_type == lower)
+    }
+
+    pub fn is_supported(model_type: &str) -> bool {
+        Self::lookup(model_type).map(|s| s.supported).unwrap_or(false)
+    }
+
+    /// Loads a supported causal LM from `config.json`.
+    /// Rejects unsupported architectures with an explicit error.
     pub fn load(model_dir: &Path, dtype: DType, device: Device) -> Result<Box<dyn CausalLM>> {
         let cfg = ModelConfig::from_dir(model_dir)?;
-        let vb = load_var_builder(model_dir, dtype, device)?;
-        let model = GenericCausalLM::load(cfg, vb, dtype, device)?;
-        Ok(Box::new(model))
+        match Self::lookup(&cfg.model_type) {
+            Some(spec) if spec.supported => {
+                let vb = load_var_builder(model_dir, dtype, device)?;
+                let model = GenericCausalLM::load(cfg, vb, dtype, device)?;
+                Ok(Box::new(model))
+            }
+            Some(spec) => Err(rt_core::RtError::InvalidArg(format!(
+                "Unsupported model_type '{}': {}. Supported: {:?}",
+                cfg.model_type,
+                spec.note,
+                Self::supported_types()
+            ))),
+            None => Err(rt_core::RtError::InvalidArg(format!(
+                "Unknown/unsupported model_type '{}'. Supported: {:?}",
+                cfg.model_type,
+                Self::supported_types()
+            ))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_rejects_unsupported_and_unknown_types() {
+        for ty in ["internlm2", "gemma", "gemma2", "phi3", "deepseek_v2", "mixtral", "mamba", "unknown_arch"] {
+            assert!(
+                !ModelRegistry::is_supported(ty),
+                "expected '{ty}' to be rejected as unsupported"
+            );
+        }
+    }
+
+    #[test]
+    fn registry_verified_flags_match_tested_families() {
+        for ty in ["llama", "mistral", "qwen2"] {
+            let spec = ModelRegistry::lookup(ty).expect("missing spec");
+            assert!(spec.supported && spec.verified, "expected '{ty}' supported & verified");
+        }
+        for ty in ["qwen3", "smollm2", "yi"] {
+            let spec = ModelRegistry::lookup(ty).expect("missing spec");
+            assert!(spec.supported && !spec.verified, "expected '{ty}' supported & unverified");
+        }
     }
 }

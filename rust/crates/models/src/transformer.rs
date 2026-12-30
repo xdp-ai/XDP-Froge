@@ -93,6 +93,7 @@ struct Attention {
     num_kv_heads: usize,
     head_dim: usize,
     sliding_window: Option<usize>,
+    attn_logit_softcapping: Option<f64>,
 }
 
 impl Attention {
@@ -110,6 +111,7 @@ impl Attention {
             num_kv_heads: cfg.kv_heads(),
             head_dim,
             sliding_window: cfg.sliding_window,
+            attn_logit_softcapping: cfg.attn_logit_softcapping,
         })
     }
 
@@ -204,6 +206,10 @@ impl Attention {
             .matmul(&kt_c)?
             .to_dtype(candle_core::DType::F32)?
             .affine(scale, 0.0)?;
+        let attn_scores = match self.attn_logit_softcapping {
+            Some(cap) if cap > 0.0 => attn_scores.affine(1.0 / cap, 0.0)?.tanh()?.affine(cap, 0.0)?,
+            _ => attn_scores,
+        };
         let mask = match self.sliding_window {
             Some(_) => self.sliding_mask(s, key_len, start_pos, candle_core::DType::F32, attn_scores.device())?,
             None => causal_mask(s, key_len, start_pos, candle_core::DType::F32, attn_scores.device())?,
@@ -282,16 +288,22 @@ struct DecoderLayer {
     mlp: Mlp,
 }
 
+fn load_norm(cfg: &ModelConfig, vb: candle_nn::VarBuilder) -> Result<RmsNorm> {
+    if cfg.model_type.eq_ignore_ascii_case("gemma")
+        || cfg.model_type.eq_ignore_ascii_case("gemma2")
+    {
+        RmsNorm::load_gemma(cfg.hidden_size, cfg.rms_norm_eps, vb)
+    } else {
+        RmsNorm::load(cfg.hidden_size, cfg.rms_norm_eps, vb)
+    }
+}
+
 impl DecoderLayer {
     fn load(cfg: &ModelConfig, vb: candle_nn::VarBuilder) -> Result<Self> {
         Ok(Self {
-            input_norm: RmsNorm::load(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("input_layernorm"))?,
+            input_norm: load_norm(cfg, vb.pp("input_layernorm"))?,
             attn: Attention::load(cfg, vb.pp("self_attn"))?,
-            post_attn_norm: RmsNorm::load(
-                cfg.hidden_size,
-                cfg.rms_norm_eps,
-                vb.pp("post_attention_layernorm"),
-            )?,
+            post_attn_norm: load_norm(cfg, vb.pp("post_attention_layernorm"))?,
             mlp: Mlp::load(cfg, vb.pp("mlp"))?,
         })
     }
@@ -349,7 +361,7 @@ impl GenericCausalLM {
         for i in 0..cfg.num_hidden_layers {
             layers.push(DecoderLayer::load(&cfg, vb_m.pp(format!("layers.{i}")))?);
         }
-        let norm = RmsNorm::load(cfg.hidden_size, cfg.rms_norm_eps, vb_m.pp("norm"))?;
+        let norm = load_norm(&cfg, vb_m.pp("norm"))?;
         let lm_head = if cfg.tie_word_embeddings {
             None
         } else {
@@ -394,6 +406,10 @@ impl CausalLM for GenericCausalLM {
             Some(head) => head.forward_candle(&x)?,
             None => x.broadcast_matmul(&self.embed_tokens.weight().t()?)?,
         };
+        let logits = match self.cfg.final_logit_softcapping {
+            Some(cap) if cap > 0.0 => logits.affine(1.0 / cap, 0.0)?.tanh()?.affine(cap, 0.0)?,
+            _ => logits,
+        };
         Ok(Tensor::from_candle(logits))
     }
 
@@ -406,6 +422,10 @@ impl CausalLM for GenericCausalLM {
         let logits = match &self.lm_head {
             Some(head) => head.forward_candle(&x)?,
             None => x.broadcast_matmul(&self.embed_tokens.weight().t()?)?,
+        };
+        let logits = match self.cfg.final_logit_softcapping {
+            Some(cap) if cap > 0.0 => logits.affine(1.0 / cap, 0.0)?.tanh()?.affine(cap, 0.0)?,
+            _ => logits,
         };
         Ok(Tensor::from_candle(logits))
     }
@@ -446,6 +466,10 @@ impl CausalLM for GenericCausalLM {
         let logits = match &self.lm_head {
             Some(head) => head.forward_candle(&x)?,
             None => x.broadcast_matmul(&self.embed_tokens.weight().t()?)?,
+        };
+        let logits = match self.cfg.final_logit_softcapping {
+            Some(cap) if cap > 0.0 => logits.affine(1.0 / cap, 0.0)?.tanh()?.affine(cap, 0.0)?,
+            _ => logits,
         };
         Ok(Tensor::from_candle(logits))
     }
@@ -513,6 +537,10 @@ impl CausalLM for GenericCausalLM {
             Some(head) => head.forward_candle(&x)?,
             None => x.broadcast_matmul(&self.embed_tokens.weight().t()?)?,
         };
+        let logits = match self.cfg.final_logit_softcapping {
+            Some(cap) if cap > 0.0 => logits.affine(1.0 / cap, 0.0)?.tanh()?.affine(cap, 0.0)?,
+            _ => logits,
+        };
         let logits_detached = logits.detach();
         Ok((Tensor::from_candle(logits_detached), detached_inputs))
     }
@@ -568,6 +596,10 @@ impl CausalLM for GenericCausalLM {
         let logits = match &self.lm_head {
             Some(head) => head.forward_candle(&normed)?,
             None => normed.broadcast_matmul(&self.embed_tokens.weight().t()?)?,
+        };
+        let logits = match self.cfg.final_logit_softcapping {
+            Some(cap) if cap > 0.0 => logits.affine(1.0 / cap, 0.0)?.tanh()?.affine(cap, 0.0)?,
+            _ => logits,
         };
         let gs = (logits * dloss_dlogits)?.sum_all()?.backward()?;
         let mut upstream = gs
@@ -769,6 +801,7 @@ impl CausalLM for GenericCausalLM {
                 num_kv_heads,
                 head_dim,
                 sliding_window: self.cfg.sliding_window,
+                attn_logit_softcapping: self.cfg.attn_logit_softcapping,
             };
             let mlp = Mlp {
                 gate_proj: MaybeLoRA::Base(Linear::new(zeros_hi.clone(), None)),
@@ -824,6 +857,9 @@ mod tests {
             rope_scaling: None,
             kv_cache_quant: false,
             fp8_enabled: false,
+            attn_logit_softcapping: None,
+            final_logit_softcapping: None,
+            hidden_act: None,
         };
         let dev = candle_core::Device::Cpu;
         let vb = candle_nn::VarBuilder::from_tensors(HashMap::new(), candle_core::DType::F16, &dev);
@@ -932,6 +968,9 @@ mod tests {
             rope_scaling: None,
             kv_cache_quant: false,
             fp8_enabled: false,
+            attn_logit_softcapping: None,
+            final_logit_softcapping: None,
+            hidden_act: None,
         };
 
         let mut tensors = HashMap::new();

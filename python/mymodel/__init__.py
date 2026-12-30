@@ -20,6 +20,16 @@ except Exception:
 
 from .models import AutoModel, supported_model_types
 from .optim import CosineScheduler
+from .dpo import dpo_loss_scalar
+from .extras import export_gguf, plot_telemetry, push_to_hub
+from .multimodal import detect_modality, scan_multimodal_dir
+from .pipeline_helpers import (
+    build_masked_shard,
+    evaluate_dpo_batch,
+    prepare_multimodal_manifest,
+    release_gate,
+)
+from .sft_mask import build_sft_loss_mask
 from .trainer import train as _rust_train
 from . import cli, nn, optim, trainer, cluster, rl, vision, reports
 
@@ -40,6 +50,17 @@ __all__ = [
     "AutoModel",
     "supported_model_types",
     "CosineScheduler",
+    "dpo_loss_scalar",
+    "build_sft_loss_mask",
+    "export_gguf",
+    "push_to_hub",
+    "plot_telemetry",
+    "detect_modality",
+    "scan_multimodal_dir",
+    "build_masked_shard",
+    "evaluate_dpo_batch",
+    "prepare_multimodal_manifest",
+    "release_gate",
     "detect_gpus",
     "auto_plan",
     "train",
@@ -61,7 +82,7 @@ __all__ = [
 
 def train(
     model: str,
-    data: str,
+    data: str | list[str] | tuple[str, ...],
     out: str = "runs/auto",
     steps: int | None = None,
     epochs: int = 1,
@@ -161,18 +182,31 @@ def train(
         log(f"Using cached model: {model} @ {requested_revision}")
     else:
         log(f"Downloading model: {model}")
-        snapshot_download(
-            repo_id=model,
-            local_dir=str(model_dir),
-            allow_patterns=[
-                "config.json",
-                "tokenizer.json",
-                "tokenizer_config.json",
-                "special_tokens_map.json",
-                "generation_config.json",
-                "model.safetensors",
-            ],
-        )
+        try:
+            snapshot_download(
+                repo_id=model,
+                local_dir=str(model_dir),
+                allow_patterns=[
+                    "config.json",
+                    "tokenizer.json",
+                    "tokenizer_config.json",
+                    "special_tokens_map.json",
+                    "generation_config.json",
+                    "model.safetensors",
+                ],
+            )
+        except Exception as exc:
+            msg = str(exc)
+            exc_name = type(exc).__name__
+            if exc_name == "GatedRepoError" or "401" in msg or "403" in msg or "gated" in msg.lower():
+                raise RuntimeError(
+                    f"Access denied downloading gated/private model '{model}'. "
+                    "Steps to fix:\n"
+                    "  1. Accept the model license on Hugging Face (https://huggingface.co/" + model + ").\n"
+                    "  2. Create a read token at https://huggingface.co/settings/tokens.\n"
+                    "  3. Export HF_TOKEN=<your_token> in your environment before running."
+                ) from exc
+            raise
         # Try to record the commit hash.
         try:
             from huggingface_hub import HfApi
@@ -210,6 +244,7 @@ def train(
         return ""
 
     def _build_from_messages(messages: list[dict]) -> str | None:
+        normalized: list[dict[str, str]] = []
         user_parts: list[str] = []
         assistant_parts: list[str] = []
         system_parts: list[str] = []
@@ -222,12 +257,20 @@ def train(
                 continue
             if role in ("user", "human"):
                 user_parts.append(content)
+                normalized.append({"role": "user", "content": content})
             elif role in ("assistant", "model", "gpt"):
                 assistant_parts.append(content)
+                normalized.append({"role": "assistant", "content": content})
             elif role in ("system", "developer"):
                 system_parts.append(content)
-        if not user_parts and not assistant_parts:
+                normalized.append({"role": "system", "content": content})
+        if not normalized:
             return None
+        if getattr(tok, "chat_template", None):
+            try:
+                return tok.apply_chat_template(normalized, tokenize=False, add_generation_prompt=False)
+            except Exception:
+                pass
         user_part = "\n".join(system_parts + user_parts) if system_parts else "\n".join(user_parts)
         outp = "\n".join(assistant_parts)
         return f"### Instruction:\n{user_part}\n\n### Response:\n{outp}"
@@ -268,33 +311,39 @@ def train(
 
         return None
 
-    data_path = Path(data)
-    if data_path.exists() and data_path.suffix.lower() == ".jsonl":
-        with data_path.open(encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    row = json.loads(line)
-                except json.JSONDecodeError:
-                    skipped_rows += 1
-                    continue
+    data_items = [data] if isinstance(data, (str, Path)) else list(data)
+    if not data_items:
+        raise ValueError("data must be a non-empty dataset id, path, or list of datasets")
+
+    for item in data_items:
+        data_path = Path(item)
+        if data_path.exists() and data_path.suffix.lower() == ".jsonl":
+            with data_path.open(encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except json.JSONDecodeError:
+                        skipped_rows += 1
+                        continue
+                    t = row_to_text(row)
+                    if t:
+                        texts.append(t)
+                    else:
+                        skipped_rows += 1
+        else:
+            # HF dataset id
+            from datasets import load_dataset
+            log(f"Loading HF dataset: {item}")
+            ds = load_dataset(str(item), split="train")
+            for row in ds:
                 t = row_to_text(row)
                 if t:
                     texts.append(t)
                 else:
                     skipped_rows += 1
-    else:
-        # HF dataset id
-        from datasets import load_dataset
-        ds = load_dataset(data, split="train")
-        for row in ds:
-            t = row_to_text(row)
-            if t:
-                texts.append(t)
-            else:
-                skipped_rows += 1
 
     if not texts:
         raise ValueError(f"No usable rows found in dataset: {data} (skipped {skipped_rows} rows)")
@@ -373,6 +422,7 @@ def train(
         save_every=50,
         log_every=1,
         target_tokens_per_step=tokens_per_step,
+        grad_accum=grad_accum,
         val_data_path=str(val_shard),
         gradient_checkpointing=gradient_checkpointing,
         flash_attention=False,
@@ -402,7 +452,7 @@ def train(
             if ckpts:
                 adapter = ckpts[-1] / "adapter.safetensors"
         if adapter.is_file():
-            _cli.cmd_merge(argparse.Namespace(
+            cli.cmd_merge(argparse.Namespace(
                 base=str(model_dir),
                 adapter=str(adapter),
                 out=str(out_dir / "merged"),
