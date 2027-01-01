@@ -1,5 +1,7 @@
 //! `py_backend`: PyO3 bindings exposing `rt_core` and `models` as `mymodel._C`.
 
+mod ddp;
+
 use models::{CausalLM, ModelRegistry};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
@@ -1025,9 +1027,28 @@ fn train_rust(
             warn!("{name} is not implemented yet and will be ignored");
         }
     }
-    if world_size > 1 {
-        warn!("world_size={world_size}, but training runs on a single device");
+    let mut ddp_devices: Vec<Device> = if world_size > 1 {
+        let detected: Vec<Device> = plan
+            .devices
+            .iter()
+            .filter_map(|d| Device::parse(d).ok())
+            .collect();
+        let target = world_size.min(detected.len()).max(1);
+        if target < world_size {
+            warn!(
+                "requested world_size={world_size}, but only {target} device(s) detected; using world_size={target}"
+            );
+        }
+        detected.into_iter().take(target).collect()
+    } else {
+        vec![device]
+    };
+    if ddp_devices.is_empty() {
+        ddp_devices.push(device);
     }
+    let effective_world = ddp_devices.len();
+    let ddp_enabled = effective_world > 1;
+    let ddp_sync_path = Path::new(out_dir).join(format!(".ddp-sync-{}.safetensors", std::process::id()));
     if !(0.0..1.0).contains(&lora_dropout) {
         return Err(PyRuntimeError::new_err("lora_dropout must be in [0, 1)"));
     }
@@ -1257,9 +1278,35 @@ fn train_rust(
     }
     let trainable_refs = model.trainable_vars();
 
+    let mut ddp_replicas: Vec<Box<dyn CausalLM>> = Vec::new();
+    let mut ddp_replica_vars: Vec<Vec<Var>> = Vec::new();
+    if ddp_enabled {
+        for &rep_dev in &ddp_devices[1..] {
+            let mut replica =
+                ModelRegistry::load(Path::new(model_dir), dtype, rep_dev).map_err(to_py_err)?;
+            replica
+                .inject_lora(&targets, lora_r, lora_alpha, lora_dropout)
+                .map_err(to_py_err)?;
+            ddp_replica_vars.push(replica.trainable_vars());
+            ddp_replicas.push(replica);
+        }
+        ddp::broadcast_lora_weights(model.as_ref(), &mut ddp_replicas, &ddp_sync_path)
+            .map_err(to_py_err)?;
+    }
+
     println!(
-        "[AutoPlan] gpus={} | devices={:?} | dtype={} | seq_len={} | grad_accum={} | train_seqs={} | val_seqs={} | steps={} (start={}) | save_every={}",
-        1, device, plan.dtype, seq_len, eff_accum, train_count, val_count, total_steps, start_step + 1, save_every
+        "[AutoPlan] gpus={} | ddp={} | devices={:?} | dtype={} | seq_len={} | grad_accum={} | train_seqs={} | val_seqs={} | steps={} (start={}) | save_every={}",
+        effective_world,
+        if ddp_enabled { "on" } else { "off" },
+        ddp_devices,
+        plan.dtype,
+        seq_len,
+        eff_accum,
+        train_count,
+        val_count,
+        total_steps,
+        start_step + 1,
+        save_every
     );
 
     for step in start_step..total_steps {
@@ -1270,7 +1317,11 @@ fn train_rust(
         let inv_accum = 1.0 / (eff_accum as f64);
 
         for micro in 0..eff_accum {
-            let seq_idx = (step * eff_accum + micro) % train_count.max(1);
+            let seq_idx = if ddp_enabled {
+                ddp::shard_seq_idx(step, eff_accum, micro, 0, effective_world, train_count)
+            } else {
+                (step * eff_accum + micro) % train_count.max(1)
+            };
             let (x_ids, y_ids) = shard.get_sequence(seq_idx);
             let x = Tensor::from_u32(x_ids, &[1, seq_len], device).map_err(to_py_err)?;
             let y = Tensor::from_u32(y_ids, &[seq_len], device).map_err(to_py_err)?;
@@ -1366,7 +1417,86 @@ fn train_rust(
             }
         }
 
-        let loss_val = loss_sum / (eff_accum as f32);
+        if ddp_enabled {
+            let mut replica_grads: Vec<Vec<Option<candle_core::Tensor>>> =
+                Vec::with_capacity(effective_world);
+            replica_grads.push(acc_grads);
+            let mut replica_loss_sum = 0.0f32;
+            let mut replica_micros = 0usize;
+
+            for (r_idx, (replica, rep_vars)) in ddp_replicas
+                .iter()
+                .zip(ddp_replica_vars.iter())
+                .enumerate()
+            {
+                let rank = r_idx + 1;
+                let rep_dev = ddp_devices[rank];
+                let mut r_acc: Vec<Option<candle_core::Tensor>> = vec![None; rep_vars.len()];
+
+                for micro in 0..eff_accum {
+                    let seq_idx = ddp::shard_seq_idx(
+                        step,
+                        eff_accum,
+                        micro,
+                        rank,
+                        effective_world,
+                        train_count,
+                    );
+                    let (x_ids, y_ids) = shard.get_sequence(seq_idx);
+                    let x = Tensor::from_u32(x_ids, &[1, seq_len], rep_dev).map_err(to_py_err)?;
+                    let y = Tensor::from_u32(y_ids, &[seq_len], rep_dev).map_err(to_py_err)?;
+
+                    let _training = rt_core::nn::lora::TrainingMode::new();
+                    let logits = replica.forward(&x).map_err(to_py_err)?;
+                    let loss = Tensor::chunked_cross_entropy(&logits, &y, 256, label_smoothing)
+                        .map_err(to_py_err)?;
+                    let micro_loss = loss.item_f32().map_err(to_py_err)?;
+                    if !micro_loss.is_finite() {
+                        error!(
+                            "[STOP] Non-finite loss ({micro_loss}) detected on rank {rank} at step {}/{} (micro {})!",
+                            step + 1,
+                            total_steps,
+                            micro + 1
+                        );
+                        return Err(PyRuntimeError::new_err(format!(
+                            "training stopped: non-finite loss ({micro_loss}) on rank {rank} at step {}",
+                            step + 1
+                        )));
+                    }
+                    replica_loss_sum += micro_loss;
+                    replica_micros += 1;
+
+                    let scaled = loss
+                        .inner
+                        .affine(scaler.scale * inv_accum, 0.0)
+                        .map_err(|e| to_py_err(e.into()))?;
+                    let grads = scaled.backward().map_err(|e| to_py_err(e.into()))?;
+                    for (i, var) in rep_vars.iter().enumerate() {
+                        if let Some(g) = grads.get(var) {
+                            r_acc[i] = Some(match r_acc[i].take() {
+                                Some(prev) => prev.add(g).map_err(|e| to_py_err(e.into()))?,
+                                None => g.clone(),
+                            });
+                        }
+                    }
+                }
+                replica_grads.push(r_acc);
+            }
+
+            let primary_candle_dev = device.to_candle().map_err(to_py_err)?;
+            acc_grads = ddp::all_reduce_mean(&replica_grads, &primary_candle_dev)
+                .map_err(|e| to_py_err(e.into()))?;
+            if replica_micros > 0 {
+                loss_sum += replica_loss_sum;
+            }
+        }
+
+        let total_micros = if ddp_enabled {
+            eff_accum * effective_world
+        } else {
+            eff_accum
+        };
+        let loss_val = loss_sum / (total_micros as f32);
         let (next_lr, ema_loss, lr_action) = sched.observe(step, loss_val as f64);
         let ema_ppl = ema_loss.min(20.0).exp();
 
@@ -1410,6 +1540,10 @@ fn train_rust(
             .step_accum(&acc_grads, scaler.inv_scale(), 1.0)
             .map_err(to_py_err)?;
         scaler.update(grad_inf);
+        if !grad_inf && ddp_enabled {
+            ddp::broadcast_lora_weights(model.as_ref(), &mut ddp_replicas, &ddp_sync_path)
+                .map_err(to_py_err)?;
+        }
         if grad_inf {
             warn!(
                 "[SKIP] Non-finite gradient detected at step {}/{} — skipped optimizer update & lowered GradScaler.",

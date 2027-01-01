@@ -166,17 +166,18 @@ python scripts/eval_compare.py \
 Measured directly with `mm.train()` on `dphn/Dolphin3.0-Llama3.2-1B` (~1B params, `LlamaForCausalLM`) + `tatsu-lab/alpaca` (`f16`, `seq_len=512`, `lora_r=8`, `grad_accum=4`, `gradient_checkpointing=True`):
 
 ![Tesla T4 Training Telemetry](image/t4_benchmark.jpg)
+![Tesla T4 100-Step Benchmark](image/t4_100_benchmark.png)
 <img width="4160" height="7024" alt="xdp-ai-XDP-Froge-diagram (1)" src="https://github.com/user-attachments/assets/12a28835-4793-4430-93d6-b06b69b07db3" />
 
-| Metric | Start (Step 1) | Final (Step 50) |
-|--------|----------------|-----------------|
-| `ema_loss` | `2.0578` | `1.8965` |
-| `val_loss` | — | `1.7231` |
-| `ema_ppl` | `7.83` | `6.66` (`step ppl: 4.91`) |
-| Throughput (`tok/s`) | `149.2` | `407.4` (avg `404.0`, peak `439.7`) |
-| Step time | `13.73s` | `~5.03s` |
-| Total tokens | `2,048` | `102,400` |
-| Total runtime (50 steps) | — | `253.5s` (~4.2 min) |
+| Metric | 50-Step Run | 100-Step Run (Latest) |
+|--------|-------------|-----------------------|
+| `ema_loss` | `2.0578` → `1.8965` | `2.0866` → `1.7437` |
+| `val_loss` | `1.7231` | `1.7067` (step 50) → `1.6582` (step 100) |
+| `ema_ppl` | `7.83` → `6.66` (`step ppl: 4.91`) | `8.06` → `5.72` (`step ppl: 4.98`) |
+| Throughput (`tok/s`) | avg `404.0` (peak `439.7`) | avg `349.1` (final `398.0`, peak `426.8`) |
+| Total tokens | `102,400` | `409,600` |
+| Total runtime | `253.5s` (~4.2 min) | `1,173.4s` (~19.6 min) |
+| NaN / Inf rows | `0` | `0` |
 
 ---
 
@@ -196,7 +197,7 @@ python -m unittest discover -s tests -v
 cargo test -p models --no-default-features
 
 # Rust runtime tests (including NF4 quantization)
-cargo test -p rt_core --no-default-features
+cargo test -p rt_core
 ```
 
 ---
@@ -221,7 +222,7 @@ MyModel/
 
 ## Notes & Known Constraints
 
-- **Single-device training:** Multi-GPU DDP is not implemented yet.
+- **Multi-GPU LoRA DDP (host-staged):** `rust/crates/py_backend/src/ddp.rs` adds disjoint sequence sharding, host-staged `f32` gradient averaging across ranks, and rank-0 LoRA weight broadcast when `world_size > 1` (zero NCCL dependency). Needs to be compiled and validated on a multi-GPU CUDA host.
 - **`lora_dropout` + `gradient_checkpointing`:** Cannot be combined (`ValueError` raised in Python before calling Rust).
 - **Planned / stubbed flags:** `flash_attention`, `swa`, `fp8`, `kv_cache_quant`, `qlora`, and `curriculum` emit a warning when `strict=False` (default) or raise `NotImplementedError` when `strict=True`.
 - **Legacy crates:** `rust/crates/llm_core` and `rust/crates/trainer` are retained for reference and are not part of the active Python backend path.
