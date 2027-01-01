@@ -1304,13 +1304,21 @@ fn train_rust(
         println!("[AutoPerf] native bf16 enabled (SM >= 8.0) — minimal GradScaler overhead.");
     }
 
+    let micro_bs: usize = if gradient_checkpointing {
+        plan.micro_batch_size.min(eff_accum).max(1)
+    } else {
+        1
+    };
+    let num_micros = eff_accum.div_ceil(micro_bs).max(1);
+
     println!(
-        "[AutoPlan] gpus={} | ddp={} | devices={:?} | dtype={} | seq_len={} | grad_accum={} | train_seqs={} | val_seqs={} | steps={} (start={}) | save_every={}",
+        "[AutoPlan] gpus={} | ddp={} | devices={:?} | dtype={} | seq_len={} | micro_bs={} | grad_accum={} | train_seqs={} | val_seqs={} | steps={} (start={}) | save_every={}",
         effective_world,
         if ddp_enabled { "on" } else { "off" },
         ddp_devices,
         plan.dtype,
         seq_len,
+        micro_bs,
         eff_accum,
         train_count,
         val_count,
@@ -1324,17 +1332,23 @@ fn train_rust(
         let cur_lr = sched.lr_for_step(step);
         let mut acc_grads: Vec<Option<candle_core::Tensor>> = vec![None; trainable_refs.len()];
         let mut loss_sum = 0.0f32;
-        let inv_accum = 1.0 / (eff_accum as f64);
+        let inv_accum = 1.0 / (num_micros as f64);
 
-        for micro in 0..eff_accum {
-            let seq_idx = if ddp_enabled {
-                ddp::shard_seq_idx(step, eff_accum, micro, 0, effective_world, train_count)
-            } else {
-                (step * eff_accum + micro) % train_count.max(1)
-            };
-            let (x_ids, y_ids) = shard.get_sequence(seq_idx);
-            let x = Tensor::from_u32(x_ids, &[1, seq_len], device).map_err(to_py_err)?;
-            let y = Tensor::from_u32(y_ids, &[seq_len], device).map_err(to_py_err)?;
+        for micro in 0..num_micros {
+            let start_m = micro * micro_bs;
+            let this_bs = micro_bs.min(eff_accum - start_m);
+            let mut idxs = Vec::with_capacity(this_bs);
+            for k in 0..this_bs {
+                let seq_idx = if ddp_enabled {
+                    ddp::shard_seq_idx(step, eff_accum, start_m + k, 0, effective_world, train_count)
+                } else {
+                    (step * eff_accum + start_m + k) % train_count.max(1)
+                };
+                idxs.push(seq_idx);
+            }
+            let (x_ids, y_ids) = shard.get_batch(&idxs);
+            let x = Tensor::from_u32(x_ids, &[this_bs, seq_len], device).map_err(to_py_err)?;
+            let y = Tensor::from_u32(y_ids, &[this_bs * seq_len], device).map_err(to_py_err)?;
 
             if gradient_checkpointing {
                 let (logits, detached_inputs) =
@@ -1346,7 +1360,7 @@ fn train_rust(
                     Var::from_tensor(&logits.inner).map_err(|e| to_py_err(e.into()))?;
                 let logits_rt =
                     Tensor::from_candle(candle_core::Tensor::clone(&*logits_var));
-                let loss = Tensor::chunked_cross_entropy(&logits_rt, &y, 256, label_smoothing)
+                let loss = Tensor::chunked_cross_entropy(&logits_rt, &y, 512, label_smoothing)
                     .map_err(to_py_err)?;
                 let micro_loss = loss.item_f32().map_err(to_py_err)?;
                 if !micro_loss.is_finite() {
@@ -1501,9 +1515,9 @@ fn train_rust(
         }
 
         let total_micros = if ddp_enabled {
-            eff_accum * effective_world
+            num_micros * effective_world
         } else {
-            eff_accum
+            num_micros
         };
         let loss_val = loss_sum / (total_micros as f32);
         let (next_lr, ema_loss, lr_action) = sched.observe(step, loss_val as f64);
