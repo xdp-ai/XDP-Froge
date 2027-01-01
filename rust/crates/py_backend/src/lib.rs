@@ -1339,7 +1339,14 @@ fn train_rust(
             if gradient_checkpointing {
                 let (logits, detached_inputs) =
                     model.forward_checkpointed(&x).map_err(to_py_err)?;
-                let loss = Tensor::chunked_cross_entropy(&logits, &y, 256, label_smoothing)
+
+                // Compute loss AND dLoss/dLogits in a single pass via a detached Var
+                // so we never run chunked_cross_entropy twice over the full vocab.
+                let logits_var =
+                    Var::from_tensor(&logits.inner).map_err(|e| to_py_err(e.into()))?;
+                let logits_rt =
+                    Tensor::from_candle(candle_core::Tensor::clone(&*logits_var));
+                let loss = Tensor::chunked_cross_entropy(&logits_rt, &y, 256, label_smoothing)
                     .map_err(to_py_err)?;
                 let micro_loss = loss.item_f32().map_err(to_py_err)?;
                 if !micro_loss.is_finite() {
@@ -1356,15 +1363,7 @@ fn train_rust(
                 }
                 loss_sum += micro_loss;
 
-                // Compute dLoss/dLogits via a separate Var so loss.backward() doesn't
-                // propagate through the detached layer graph.
-                let logits_var =
-                    Var::from_tensor(&logits.inner).map_err(|e| to_py_err(e.into()))?;
-                let logits_rt =
-                    Tensor::from_candle(candle_core::Tensor::clone(&*logits_var));
-                let loss2 = Tensor::chunked_cross_entropy(&logits_rt, &y, 256, label_smoothing)
-                    .map_err(to_py_err)?;
-                let gs = loss2.inner.backward().map_err(|e| to_py_err(e.into()))?;
+                let gs = loss.inner.backward().map_err(|e| to_py_err(e.into()))?;
                 let dloss_dlogits = gs
                     .get(&*logits_var)
                     .ok_or_else(|| {
