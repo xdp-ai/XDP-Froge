@@ -1,3 +1,4 @@
+<img width="6428" height="5808" alt="xdp-ai-XDP-Froge-diagram" src="https://github.com/user-attachments/assets/506b047a-cfd7-4dcd-8c69-03de18ea2a17" />
 # XDP-Forge 
 > [!NOTE]
 > ### **Cross-Platform Hardware Support**
@@ -6,7 +7,7 @@
 https://github.com/user-attachments/assets/b3dab8af-1715-4906-bc64-d9ef4325465d
 
 
-**XDP-Forge** (`mymodel`) is a lightweight LLM fine-tuning library with a **pure-Rust training engine** (`PyO3` + `candle-core`) and a **clean Python API**. It is designed to train and merge Llama-style causal language models efficiently on consumer and cloud GPUs (such as NVIDIA Tesla T4, 15 GB VRAM).
+**XDP-Forge** is a lightweight LLM fine-tuning library with a **pure-Rust training engine** (`PyO3` + `candle-core`) and a **clean Python API**. It is designed to train and merge Llama-style causal language models efficiently on consumer and cloud GPUs (such as NVIDIA Tesla T4, 15 GB VRAM).
 
 ---
 
