@@ -84,4 +84,37 @@ impl PackedShard {
         let slice = &self.tokens[start..start + self.seq_len + 1];
         (slice[..self.seq_len].to_vec(), slice[1..].to_vec())
     }
+
+    /// Returns flattened `(input_ids, targets)` for a batch of sequence indices
+    /// with layout `[indices.len(), seq_len]`.
+    pub fn get_batch(&self, indices: &[usize]) -> (Vec<u32>, Vec<u32>) {
+        let total = indices.len() * self.seq_len;
+        let mut xs = Vec::with_capacity(total);
+        let mut ys = Vec::with_capacity(total);
+        for &idx in indices {
+            let i = idx % self.num_sequences;
+            let start = i * (self.seq_len + 1);
+            let slice = &self.tokens[start..start + self.seq_len + 1];
+            xs.extend_from_slice(&slice[..self.seq_len]);
+            ys.extend_from_slice(&slice[1..]);
+        }
+        (xs, ys)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn get_batch_packs_multiple_sequences_in_order() {
+        let shard = PackedShard {
+            tokens: vec![1, 2, 3, 4, 10, 20, 30, 40],
+            seq_len: 3,
+            num_sequences: 2,
+        };
+        let (xs, ys) = shard.get_batch(&[0, 1]);
+        assert_eq!(xs, vec![1, 2, 3, 10, 20, 30]);
+        assert_eq!(ys, vec![2, 3, 4, 20, 30, 40]);
+    }
 }

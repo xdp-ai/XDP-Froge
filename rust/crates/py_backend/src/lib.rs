@@ -1294,6 +1294,16 @@ fn train_rust(
             .map_err(to_py_err)?;
     }
 
+    if gradient_checkpointing && plan.min_free_vram_mb >= 40_000 {
+        println!(
+            "[AutoPerf] GPU has {} MB free VRAM — disabling `gradient_checkpointing` can speed up training by ~1.3x–1.4x.",
+            plan.min_free_vram_mb
+        );
+    }
+    if plan.dtype == "bf16" {
+        println!("[AutoPerf] native bf16 enabled (SM >= 8.0) — minimal GradScaler overhead.");
+    }
+
     println!(
         "[AutoPlan] gpus={} | ddp={} | devices={:?} | dtype={} | seq_len={} | grad_accum={} | train_seqs={} | val_seqs={} | steps={} (start={}) | save_every={}",
         effective_world,
