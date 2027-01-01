@@ -1,9 +1,7 @@
 # XDP-Forge 
-> [!WARNING]
-> ### **⚠️ CUDA-Compatible NVIDIA GPU Required**
-> **You must have an NVIDIA GPU (or any CUDA-compatible GPU) with CUDA Toolkit (`nvcc`) installed to train models with XDP-Forge.** CPU-only execution and non-CUDA GPUs are not supported.
-> 
-> **Forge open-source LLMs at Rust speed.**
+> [!NOTE]
+> ### **Cross-Platform Hardware Support**
+> **XDP-Forge** runs on **NVIDIA GPUs (`--features cuda`)**, **Apple Silicon macOS (`--features metal`)**, and **CPU (Windows / Linux / macOS)**. **AMD ROCm** detection (`rocm-smi`) is included for future/PyTorch-ROCm fallback.
 
 https://github.com/user-attachments/assets/b3dab8af-1715-4906-bc64-d9ef4325465d
 
