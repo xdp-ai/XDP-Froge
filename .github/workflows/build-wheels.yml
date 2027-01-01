@@ -17,6 +17,9 @@ jobs:
           - os: ubuntu-latest
             features: candle
             args: ""
+          - os: ubuntu-24.04-arm
+            features: candle
+            args: ""
           - os: macos-14
             features: metal
             args: "--features metal"
