@@ -21,7 +21,7 @@ except Exception:
 from .models import AutoModel, supported_model_types
 from .optim import CosineScheduler
 from .dpo import dpo_loss_scalar
-from .extras import export_gguf, plot_telemetry, push_to_hub
+from .extras import export_gguf, export_ollama_modelfile, plot_telemetry, push_to_hub
 from .multimodal import detect_modality, scan_multimodal_dir
 from .pipeline_helpers import (
     build_masked_shard,

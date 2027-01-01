@@ -137,3 +137,24 @@ def plot_telemetry(
     fig.savefig(out, dpi=150)
     plt.close(fig)
     return out
+
+
+def export_ollama_modelfile(
+    gguf_path: str | Path,
+    out_path: str | Path | None = None,
+    system_prompt: str | None = None,
+    temperature: float = 0.7,
+) -> Path:
+    """Write a ready-to-use Ollama `Modelfile` pointing to `gguf_path`."""
+    gguf = Path(gguf_path).resolve()
+    out = Path(out_path) if out_path else gguf.parent / "Modelfile"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        f"FROM {gguf}",
+        f"PARAMETER temperature {temperature}",
+    ]
+    if system_prompt:
+        escaped = system_prompt.replace('"""', '\\"\\"\\"')
+        lines.append(f'SYSTEM """{escaped}"""')
+    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return out

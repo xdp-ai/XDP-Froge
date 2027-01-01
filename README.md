@@ -143,6 +143,9 @@ mm.plot_telemetry("runs/my_run/telemetry.jsonl", "runs/my_run/telemetry.png")
 # Convert a merged model to GGUF (requires llama.cpp)
 mm.export_gguf("runs/my_run/merged", "runs/my_run/model.gguf", quantization="f16")
 
+# Generate an Ollama Modelfile from the GGUF export
+mm.export_ollama_modelfile("runs/my_run/model.gguf", system_prompt="You are a helpful assistant.")
+
 # Upload a merged model or adapter to Hugging Face Hub
 url = mm.push_to_hub("runs/my_run/merged", repo_id="username/my-model", private=False)
 print(url)
@@ -174,6 +177,20 @@ Measured directly with `mm.train()` on `dphn/Dolphin3.0-Llama3.2-1B` (~1B params
 | Total tokens | `102,400` | `409,600` |
 | Total runtime | `253.5s` (~4.2 min) | `1,173.4s` (~19.6 min) |
 | NaN / Inf rows | `0` | `0` |
+
+### Head-to-Head: XDP-Forge vs. PyTorch + PEFT (Same Tesla T4)
+
+Measured on the exact same GPU (`Tesla T4`, 15 GB VRAM), model (`dphn/Dolphin3.0-Llama3.2-1B`), `f16`, `seq_len=512`, `lora_r=8`, `grad_accum=4`, `gradient_checkpointing=True` (2,048 tokens/step):
+
+![XDP-Forge vs PyTorch + PEFT on Tesla T4](image/xdp_vs_pytorch_t4.png)
+
+| Engine | Avg Throughput (`tok/s`) | Peak (`tok/s`) | Avg Step Time | Notes |
+|--------|--------------------------|----------------|---------------|-------|
+| **XDP-Forge** (Rust `candle-core`, v0.1) | `404.0` | `439.7` | `~5.03s` | No FlashAttention / SDPA yet; `micro_batch=1` |
+| **PyTorch + PEFT** (SDPA / cuBLAS) | `2,108.9` | `2,170.2` | `0.97s` | Peak VRAM: `3,188 MB` |
+
+> [!NOTE]
+> PyTorch + PEFT is currently **~5.2× faster** on Tesla T4 because it uses fused SDPA/cuBLAS kernels. Adding **FlashAttention-2 / fused SDPA** and **batched forward (`micro_batch > 1`)** to `XDP-Forge`'s Rust engine is the top priority to close and surpass this gap.
 
 ---
 
