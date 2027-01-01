@@ -165,8 +165,6 @@ Measured directly with `mm.train()` on `dphn/Dolphin3.0-Llama3.2-1B` (~1B params
 
 ![Tesla T4 Training Telemetry](image/t4_benchmark.jpg)
 ![Tesla T4 100-Step Benchmark](image/t4_100_benchmark.png)
-<img width="4160" height="7024" alt="xdp-ai-XDP-Froge-diagram (1)" src="https://github.com/user-attachments/assets/12a28835-4793-4430-93d6-b06b69b07db3" />
-
 | Metric | 50-Step Run | 100-Step Run (Latest) |
 |--------|-------------|-----------------------|
 | `ema_loss` | `2.0578` → `1.8965` | `2.0866` → `1.7437` |
