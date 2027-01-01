@@ -149,7 +149,7 @@ impl Tensor {
         let mut start = 0;
         while start < n {
             let len = (n - start).min(cs);
-            let lc = flat_l.narrow(0, start, len)?.to_dtype(candle_core::DType::F32)?;
+            let lc = flat_l.narrow(0, start, len)?;
             let tc = flat_t.narrow(0, start, len)?;
             let chunk_loss = Self::cross_entropy_smooth(
                 &Self::from_candle(lc),
@@ -172,7 +172,11 @@ impl Tensor {
 
     /// Cross-entropy with optional label smoothing.
     pub fn cross_entropy_smooth(logits: &Self, targets: &Self, eps: f64) -> Result<Self> {
-        let l = logits.inner.to_dtype(candle_core::DType::F32)?;
+        let l = if logits.inner.dtype() == candle_core::DType::F32 {
+            logits.inner.clone()
+        } else {
+            logits.inner.to_dtype(candle_core::DType::F32)?
+        };
         let log_probs = ops::log_softmax(&l, candle_core::D::Minus1)?;
         let dims = l.dims2()?;
         let (rows, _vocab) = (dims.0, dims.1);
@@ -182,6 +186,9 @@ impl Tensor {
             .to_dtype(candle_core::DType::I64)?
             .reshape((rows, 1))?;
         let nll = log_probs.gather(&targets_inner, 1)?.mean_all()?.neg()?;
+        if eps <= 0.0 {
+            return Ok(Self::from_candle(nll));
+        }
         // Smooth term: mean of all log_probs (encourages uniform distribution)
         let smooth = log_probs.mean_all()?.neg()?;
         let loss = (nll.affine(1.0 - eps, 0.0)? + smooth.affine(eps, 0.0)?)?;
