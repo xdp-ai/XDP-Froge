@@ -202,10 +202,12 @@ impl Attention {
         let v_c = v.contiguous()?;
 
         let scale = 1.0 / (self.head_dim as f64).sqrt();
-        let attn_scores = q_c
+        // Scale Q (shape [b, h, s, d]) instead of attn_scores ([b, h, s, s]) —
+        // mathematically identical and avoids allocating/scanning an extra [b, h, s, s] tensor.
+        let q_scaled = q_c.affine(scale, 0.0)?;
+        let attn_scores = q_scaled
             .matmul(&kt_c)?
-            .to_dtype(candle_core::DType::F32)?
-            .affine(scale, 0.0)?;
+            .to_dtype(candle_core::DType::F32)?;
         let attn_scores = match self.attn_logit_softcapping {
             Some(cap) if cap > 0.0 => attn_scores.affine(1.0 / cap, 0.0)?.tanh()?.affine(cap, 0.0)?,
             _ => attn_scores,
