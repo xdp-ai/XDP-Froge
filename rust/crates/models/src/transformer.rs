@@ -23,6 +23,20 @@ fn causal_mask(
     dtype: candle_core::DType,
     device: &candle_core::Device,
 ) -> Result<candle_core::Tensor> {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    thread_local! {
+        static MASK_CACHE: RefCell<HashMap<(usize, usize, usize, candle_core::DType, String), candle_core::Tensor>> =
+            RefCell::new(HashMap::new());
+    }
+
+    let dev_key = format!("{:?}", device.location());
+    let key = (query_len, key_len, start_pos, dtype, dev_key);
+    if let Some(cached) = MASK_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return Ok(cached);
+    }
+
     let mut data = vec![0f32; query_len * key_len];
     for i in 0..query_len {
         for j in (start_pos + i + 1)..key_len {
@@ -31,6 +45,13 @@ fn causal_mask(
     }
     let m = candle_core::Tensor::from_vec(data, (1, 1, query_len, key_len), device)?
         .to_dtype(dtype)?;
+    MASK_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() > 64 {
+            map.clear();
+        }
+        map.insert(key, m.clone());
+    });
     Ok(m)
 }
 
